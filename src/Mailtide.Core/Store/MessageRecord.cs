@@ -22,6 +22,8 @@ internal sealed class MessageRecord
 
     public required string BodyText { get; set; }
 
+    public string PreviewText { get; set; } = string.Empty;
+
     public string? BodyHtml { get; set; }
 
     public string ToAddresses { get; set; } = "[]";

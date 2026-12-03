@@ -23,11 +23,10 @@ public sealed partial class MailtideApp
             await _dbGate.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
-                var message = await _db.Messages
-                    .AsNoTracking()
-                    .SingleOrDefaultAsync(
-                        item => item.AccountId == accountId && item.Id == messageId,
-                        cancellationToken)
+                var message = await _db.Messages.AsNoTracking()
+                    .Where(item => item.AccountId == accountId && item.Id == messageId)
+                    .Select(item => new { item.MailboxId, item.RemoteId })
+                    .SingleOrDefaultAsync(cancellationToken)
                     .ConfigureAwait(false)
                     ?? throw new InvalidOperationException($"Message '{messageId}' was not found.");
                 var mailbox = await _db.Mailboxes
@@ -71,6 +70,7 @@ public sealed partial class MailtideApp
                     .ConfigureAwait(false);
                 message.BodyText = remote.BodyText;
                 message.BodyHtml = remote.BodyHtml;
+                message.PreviewText = MessagePreview.FromBody(remote.BodyText, remote.BodyHtml);
                 message.Subject = remote.Subject;
                 message.FromAddress = remote.FromAddress;
                 message.ToAddresses = PackedStringList.Encode(remote.ToAddresses);
@@ -98,25 +98,7 @@ public sealed partial class MailtideApp
                     }
                 }
 
-                await _db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
-                await _db.Database.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
-                try
-                {
-                    await MessageSearchIndex
-                        .UpsertAsync(
-                            _db,
-                            message.Id,
-                            message.Subject,
-                            message.FromAddress,
-                            message.BodyText,
-                            message.BodyHtml,
-                            cancellationToken)
-                        .ConfigureAwait(false);
-                }
-                finally
-                {
-                    await _db.Database.CloseConnectionAsync().ConfigureAwait(false);
-                }
+                await SaveIndexedMessageAsync(message, cancellationToken).ConfigureAwait(false);
             }
             finally
             {
@@ -126,6 +108,28 @@ public sealed partial class MailtideApp
         finally
         {
             workGate.Release();
+        }
+    }
+
+    private async Task SaveIndexedMessageAsync(MessageRecord message, CancellationToken cancellationToken)
+    {
+        var addedBlobs = _db.ChangeTracker.Entries<AttachmentRecord>()
+            .Where(e => e.State == EntityState.Added && !e.Entity.ContentOmitted)
+            .Select(e => e.Entity.BlobRelativePath)
+            .ToArray();
+        try
+        {
+            await using var transaction = await _db.Database.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+            await _db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+            using var upsert = MessageSearchIndex.CreateUpsertCommand(_db);
+            await MessageSearchIndex.UpsertAsync(upsert, message, cancellationToken).ConfigureAwait(false);
+            await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            _db.ChangeTracker.Clear();
+            AttachmentBlob.DeleteFiles(_appDataDirectory, addedBlobs);
+            throw;
         }
     }
 }

@@ -77,6 +77,60 @@ public sealed class KnownMessageBodyColumnTests
         }
     }
 
+    [TestMethod]
+    public async Task Lists_threads_and_filter_only_search_return_stored_previews_with_both_body_columns_hidden()
+    {
+        using var fixture = new CoreAppFixture();
+        fixture.Imap.SeedMailboxes(new RemoteMailbox("INBOX", "INBOX", MailboxRole.Inbox));
+        var plain = new RemoteMessage("1", "First", "bob@example.com", DateTimeOffset.UnixEpoch,
+            false, "Visible   line\nOn Monday Bob wrote:\n> quoted")
+        {
+            InternetMessageId = "<root>", IsFlagged = true, SizeBytes = 200,
+            ToAddresses = ["alice@example.com"],
+        };
+        fixture.Imap.SeedMessages("INBOX", plain, plain with
+        {
+            RemoteId = "2", Subject = "Second", BodyText = "\t", BodyHtml = "<b>HTML</b> &amp; more",
+            InternetMessageId = "<reply>", References = ["<root>"],
+            Attachments = [new RemoteAttachment("report.pdf", "application/pdf", [])],
+        });
+        await using var app = await fixture.OpenAppAsync();
+        var account = await app.AddManualAccountAsync(Draft());
+        await app.SyncNowAsync(account.Id);
+        var mailbox = (await app.ListMailboxesAsync(account.Id)).Single().Id;
+
+        static void Check(IEnumerable<MessageInfo> messages, params string[] expected) =>
+            CollectionAssert.AreEquivalent(expected, messages.Select(m => m.Preview).ToArray());
+
+        RenameBodyColumns(fixture.AppDataDirectory, hide: true);
+        try
+        {
+            const string first = "Visible line";
+            const string second = "HTML & more";
+            Check(await app.ListMessagesAsync(account.Id, mailbox), first, second);
+            Check(await app.ListUnifiedInboxAsync(), first, second);
+            Check((await app.ListMailboxThreadsAsync(account.Id, mailbox)).Single().Messages, first, second);
+            Check((await app.ListUnifiedInboxThreadsAsync()).Single().Messages, first, second);
+            foreach (var (query, previews) in new (string, string[])[]
+            {
+                ("is:unread is:flagged from:bob to:me larger:10 in:inbox after:1960-01-01", [first, second]),
+                ("has:attachment filename:PDF", [second]),
+                ("-has:attachment -filename:pdf", [first]),
+                ("subject:Second before:1999-01-01", [second]),
+                ("-isible", [second]),
+                ("absent-middle-term", []),
+            })
+            {
+                Check(await app.SearchMessagesAsync(account.Id, mailbox, query), previews);
+                Check(await app.SearchUnifiedInboxAsync(query), previews);
+            }
+        }
+        finally
+        {
+            RenameBodyColumns(fixture.AppDataDirectory, hide: false);
+        }
+    }
+
     private static void RenameBodyColumns(string appDataDirectory, bool hide)
     {
         var path = Path.Combine(appDataDirectory, "mailtide.db");

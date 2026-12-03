@@ -8,7 +8,7 @@ internal static class PackedStringList
         JsonSerializer.Serialize(values);
 
     public static IReadOnlyList<string> Decode(string? encoded) =>
-        string.IsNullOrWhiteSpace(encoded)
+        string.IsNullOrWhiteSpace(encoded) || encoded == "[]"
             ? []
             : JsonSerializer.Deserialize<string[]>(encoded) ?? [];
 }

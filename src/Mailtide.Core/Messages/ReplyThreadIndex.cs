@@ -7,63 +7,64 @@ namespace Mailtide.Core;
 /// </summary>
 internal static class ReplyThreadIndex
 {
-    public static IReadOnlyList<MessageThreadInfo> Group(
-        IReadOnlyList<MessageRecord> records,
-        Func<MessageRecord, MessageInfo> toInfo)
+    public static IReadOnlyList<MessageThreadInfo> Group(IReadOnlyList<MessageHeader> records)
     {
         ArgumentNullException.ThrowIfNull(records);
-        ArgumentNullException.ThrowIfNull(toInfo);
 
         if (records.Count == 0)
         {
             return [];
         }
 
-        var parent = records.ToDictionary(record => record.Id, record => record.Id);
+        var parent = new int[records.Count];
+        var tokenOwner = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
 
-        Guid Find(Guid id)
+        int Find(int index)
         {
-            while (parent[id] != id)
+            while (parent[index] != index)
             {
-                parent[id] = parent[parent[id]];
-                id = parent[id];
+                parent[index] = parent[parent[index]];
+                index = parent[index];
             }
-
-            return id;
+            return index;
         }
 
-        void Union(Guid left, Guid right)
+        void Link(int index, string? value)
         {
-            left = Find(left);
-            right = Find(right);
-            if (left != right)
+            var token = Normalize(value);
+            if (token is null)
             {
-                parent[right] = left;
+                return;
             }
-        }
 
-        var tokenOwner = new Dictionary<string, Guid>(StringComparer.OrdinalIgnoreCase);
-        foreach (var record in records)
-        {
-            foreach (var token in Tokens(record))
+            if (!tokenOwner.TryAdd(token, index))
             {
-                if (tokenOwner.TryGetValue(token, out var owner))
-                {
-                    Union(record.Id, owner);
-                }
-                else
-                {
-                    tokenOwner[token] = record.Id;
-                }
+                parent[Find(tokenOwner[token])] = Find(index);
             }
         }
 
-        return records
-            .GroupBy(record => Find(record.Id))
+        for (var i = 0; i < records.Count; i++)
+        {
+            parent[i] = i;
+            var record = records[i];
+            Link(i, record.InternetMessageId);
+            foreach (var reference in PackedStringList.Decode(record.ReferencesJson))
+            {
+                Link(i, reference);
+            }
+        }
+
+        return Enumerable.Range(0, records.Count)
+            .GroupBy(Find, index => records[index])
             .Select(group =>
             {
+                if (group.Count() == 1)
+                {
+                    var single = group.First().ToInfo();
+                    return new MessageThreadInfo(single, [single]);
+                }
                 var ordered = group
-                    .Select(toInfo)
+                    .Select(record => record.ToInfo())
                     .OrderByDescending(message => message.ReceivedAt)
                     .ThenBy(message => message.Subject)
                     .ToList();
@@ -72,24 +73,6 @@ internal static class ReplyThreadIndex
             .OrderByDescending(thread => thread.Latest.ReceivedAt)
             .ThenBy(thread => thread.Latest.Subject)
             .ToList();
-    }
-
-    private static IEnumerable<string> Tokens(MessageRecord record)
-    {
-        var own = Normalize(record.InternetMessageId);
-        if (own is not null)
-        {
-            yield return own;
-        }
-
-        foreach (var reference in PackedStringList.Decode(record.ReferencesJson))
-        {
-            var token = Normalize(reference);
-            if (token is not null)
-            {
-                yield return token;
-            }
-        }
     }
 
     private static string? Normalize(string? value)

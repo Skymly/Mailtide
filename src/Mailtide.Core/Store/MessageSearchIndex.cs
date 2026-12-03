@@ -1,167 +1,125 @@
+using System.Text;
+using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Storage;
 
 namespace Mailtide.Core.Store;
 
-/// <summary>
-/// FTS5 index over Message subject/from/body and stripped HTML. Search does not
-/// load BodyHtml into the application.
-/// </summary>
 internal static class MessageSearchIndex
 {
-    public static async Task UpsertAsync(
+    // Independently allocated integer keys remain stable when SQLite VACUUM
+    // renumbers implicit rowids in Messages. Both FTS indexes share the key.
+    public static SqliteCommand CreateUpsertCommand(MailtideDbContext db)
+    {
+        var connection = (SqliteConnection)db.Database.GetDbConnection();
+        var command = connection.CreateCommand();
+        command.Transaction = (SqliteTransaction?)db.Database.CurrentTransaction?.GetDbTransaction();
+        command.CommandText = """
+            INSERT OR IGNORE INTO MessageSearchKeys(MessageId) VALUES ($id);
+            INSERT OR REPLACE INTO MessageFts(rowid, MessageId, Subject, FromAddress, BodyText, HtmlText)
+            VALUES ((SELECT SearchId FROM MessageSearchKeys WHERE MessageId=$id),
+                    lower($id), $subject, $from, $body, $html);
+            INSERT OR REPLACE INTO MessageSubstringFts(rowid, Subject, FromAddress, BodyText)
+            VALUES (last_insert_rowid(), lower($subject), lower($from), lower($body));
+            """;
+        foreach (var name in new[] { "$id", "$subject", "$from", "$body", "$html" })
+        {
+            command.Parameters.Add(name, SqliteType.Text);
+        }
+        return command;
+    }
+
+    public static Task UpsertAsync(SqliteCommand command, MessageRecord message, CancellationToken cancellationToken)
+    {
+        command.Parameters["$id"].Value = message.Id;
+        command.Parameters["$subject"].Value = message.Subject;
+        command.Parameters["$from"].Value = message.FromAddress;
+        command.Parameters["$body"].Value = message.BodyText;
+        command.Parameters["$html"].Value = HtmlText.Strip(message.BodyHtml);
+        return command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    public static Task UpdateEnvelopeAsync(
         MailtideDbContext db,
         Guid messageId,
         string subject,
         string fromAddress,
-        string bodyText,
-        string? bodyHtml,
-        CancellationToken cancellationToken)
-    {
-        var id = messageId.ToString("D");
-        await DeleteAsync(db, messageId, cancellationToken).ConfigureAwait(false);
-        await using var command = db.Database.GetDbConnection().CreateCommand();
-        command.CommandText =
-            """
-            INSERT INTO MessageFts (MessageId, Subject, FromAddress, BodyText, HtmlText)
-            VALUES (@id, @subject, @from, @body, @html)
-            """;
-        Add(command, "@id", id);
-        Add(command, "@subject", subject);
-        Add(command, "@from", fromAddress);
-        Add(command, "@body", bodyText);
-        Add(command, "@html", HtmlText.Strip(bodyHtml));
-        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-    }
+        CancellationToken cancellationToken) =>
+        db.Database.ExecuteSqlInterpolatedAsync($"""
+            UPDATE MessageFts SET Subject={subject}, FromAddress={fromAddress}
+            WHERE rowid=(SELECT SearchId FROM MessageSearchKeys WHERE MessageId={messageId});
+            INSERT OR REPLACE INTO MessageSubstringFts(rowid, Subject, FromAddress, BodyText)
+            SELECT rowid, lower(Subject), lower(FromAddress), lower(BodyText)
+            FROM MessageFts WHERE rowid=(SELECT SearchId FROM MessageSearchKeys WHERE MessageId={messageId});
+            """, cancellationToken);
 
-    public static async Task UpdateEnvelopeAsync(
-        MailtideDbContext db,
-        Guid messageId,
-        string subject,
-        string fromAddress,
-        CancellationToken cancellationToken)
-    {
-        var id = messageId.ToString("D");
-        string? body = null;
-        string? html = null;
-        var found = false;
-        await using (var command = db.Database.GetDbConnection().CreateCommand())
-        {
-            command.CommandText = "SELECT BodyText, HtmlText FROM MessageFts WHERE MessageId = @id";
-            Add(command, "@id", id);
-            await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-            if (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-            {
-                found = true;
-                body = reader.IsDBNull(0) ? string.Empty : reader.GetString(0);
-                html = reader.IsDBNull(1) ? null : reader.GetString(1);
-            }
-        }
-
-        if (!found)
-        {
-            return;
-        }
-
-        await DeleteAsync(db, messageId, cancellationToken).ConfigureAwait(false);
-        await using var insert = db.Database.GetDbConnection().CreateCommand();
-        insert.CommandText =
-            """
-            INSERT INTO MessageFts (MessageId, Subject, FromAddress, BodyText, HtmlText)
-            VALUES (@id, @subject, @from, @body, @html)
-            """;
-        Add(insert, "@id", id);
-        Add(insert, "@subject", subject);
-        Add(insert, "@from", fromAddress);
-        Add(insert, "@body", body ?? string.Empty);
-        Add(insert, "@html", html ?? string.Empty);
-        await insert.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-    }
-
-    public static async Task DeleteAsync(
-        MailtideDbContext db,
-        Guid messageId,
-        CancellationToken cancellationToken)
-    {
-        await using var command = db.Database.GetDbConnection().CreateCommand();
-        command.CommandText = "DELETE FROM MessageFts WHERE MessageId = @id";
-        Add(command, "@id", messageId.ToString("D"));
-        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-    }
-
+    // Called inside the V9 migration transaction. INSERT ... SELECT streams the
+    // source in SQLite, passing at most one HTML body at a time to managed code.
     public static async Task RebuildAllAsync(MailtideDbContext db, CancellationToken cancellationToken)
     {
-        await db.Database.ExecuteSqlRawAsync("DELETE FROM MessageFts", cancellationToken)
-            .ConfigureAwait(false);
-
-        var rows = await db.Messages
-            .AsNoTracking()
-            .Select(m => new { m.Id, m.Subject, m.FromAddress, m.BodyText, m.BodyHtml })
-            .ToListAsync(cancellationToken)
-            .ConfigureAwait(false);
-
-        foreach (var row in rows)
+        var connection = (SqliteConnection)db.Database.GetDbConnection();
+        connection.CreateFunction<string?, string>("mailtide_strip_html", HtmlText.Strip);
+        try
         {
-            await UpsertAsync(
-                    db,
-                    row.Id,
-                    row.Subject,
-                    row.FromAddress,
-                    row.BodyText,
-                    row.BodyHtml,
-                    cancellationToken)
-                .ConfigureAwait(false);
+            await db.Database.ExecuteSqlRawAsync("""
+                DROP TRIGGER IF EXISTS Messages_DeleteSearchIndex;
+                DROP TABLE IF EXISTS MessageFts;
+                DROP TABLE IF EXISTS MessageSubstringFts;
+                DROP TABLE IF EXISTS MessageSearchKeys;
+                CREATE TABLE MessageSearchKeys(SearchId INTEGER PRIMARY KEY, MessageId TEXT NOT NULL UNIQUE);
+                INSERT INTO MessageSearchKeys(MessageId) SELECT Id FROM Messages;
+                CREATE VIRTUAL TABLE MessageFts USING fts5(
+                    MessageId UNINDEXED, Subject, FromAddress, BodyText, HtmlText, tokenize='unicode61');
+                CREATE VIRTUAL TABLE MessageSubstringFts USING fts5(
+                    Subject, FromAddress, BodyText, tokenize='trigram case_sensitive 1',
+                    content='', contentless_delete=1);
+                INSERT INTO MessageFts(rowid, MessageId, Subject, FromAddress, BodyText, HtmlText)
+                SELECT k.SearchId, lower(m.Id), m.Subject, m.FromAddress, m.BodyText, mailtide_strip_html(m.BodyHtml)
+                FROM Messages m JOIN MessageSearchKeys k ON k.MessageId=m.Id;
+                INSERT INTO MessageSubstringFts(rowid, Subject, FromAddress, BodyText)
+                SELECT rowid, lower(Subject), lower(FromAddress), lower(BodyText) FROM MessageFts;
+
+                CREATE TRIGGER Messages_DeleteSearchIndex AFTER DELETE ON Messages BEGIN
+                    DELETE FROM MessageSubstringFts WHERE rowid=(SELECT SearchId FROM MessageSearchKeys WHERE MessageId=old.Id);
+                    DELETE FROM MessageFts WHERE rowid=(SELECT SearchId FROM MessageSearchKeys WHERE MessageId=old.Id);
+                    DELETE FROM MessageSearchKeys WHERE MessageId=old.Id;
+                END;
+                """, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            connection.CreateFunction<string?, string>("mailtide_strip_html", null);
         }
     }
 
-    public static async Task<IReadOnlyList<Guid>> SearchIdsAsync(
-        MailtideDbContext db,
-        string text,
-        CancellationToken cancellationToken)
+    public static IQueryable<Guid> PrefixMatches(MailtideDbContext db, string text)
     {
-        var match = ToMatchQuery(text);
-        if (string.IsNullOrEmpty(match))
+        if (text.Contains('\0'))
         {
-            return [];
+            // FTS5 cannot parse a NUL in a MATCH expression.
+            return db.Messages.Where(m => false).Select(m => m.Id);
         }
 
-        var ids = new List<Guid>();
-        await using var command = db.Database.GetDbConnection().CreateCommand();
-        command.CommandText = "SELECT MessageId FROM MessageFts WHERE MessageFts MATCH @q";
-        Add(command, "@q", match);
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-        {
-            if (Guid.TryParse(reader.GetString(0), out var id))
-            {
-                ids.Add(id);
-            }
-        }
-
-        return ids;
-    }
-
-    public static string ToMatchQuery(string text)
-    {
         var tokens = text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
-        if (tokens.Length == 0)
-        {
-            return string.Empty;
-        }
-
-        return string.Join(" AND ", tokens.Select(QuotePrefix));
+        var match = string.Join(" AND ", tokens.Select(token => Quote(token) + "*"));
+        return db.Database.SqlQuery<Guid>(
+            $"SELECT upper(MessageId) AS Value FROM MessageFts WHERE MessageFts MATCH {match}");
     }
 
-    private static string QuotePrefix(string token)
+    public static bool CanIndexSubstring(string text) =>
+        !text.Contains('\0') && text.EnumerateRunes().Take(3).Count() == 3;
+
+    public static IQueryable<Guid> SubstringMatches(MailtideDbContext db, string lowerNeedle)
     {
-        var escaped = token.Replace("\"", "\"\"", StringComparison.Ordinal);
-        return "\"" + escaped + "\"*";
+        // Index precisely the same SQLite lower() values as the short-needle
+        // instr fallback. MATCH is a literal contiguous trigram phrase.
+        var phrase = Quote(lowerNeedle);
+        return db.Database.SqlQuery<Guid>($"""
+            SELECT MessageId AS Value FROM MessageSearchKeys WHERE SearchId IN
+                (SELECT rowid FROM MessageSubstringFts WHERE MessageSubstringFts MATCH {phrase})
+            """);
     }
 
-    private static void Add(System.Data.Common.DbCommand command, string name, string value)
-    {
-        var parameter = command.CreateParameter();
-        parameter.ParameterName = name;
-        parameter.Value = value;
-        command.Parameters.Add(parameter);
-    }
+    private static string Quote(string token) =>
+        "\"" + token.Replace("\"", "\"\"", StringComparison.Ordinal) + "\"";
 }

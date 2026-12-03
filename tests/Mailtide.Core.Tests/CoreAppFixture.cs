@@ -3,6 +3,9 @@ using Mailtide.Core.Auth;
 using Mailtide.Core.Imap;
 using Mailtide.Core.Security;
 using Mailtide.Core.Smtp;
+using Mailtide.Core.Store;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 
 namespace Mailtide.Core.Tests;
 
@@ -23,6 +26,17 @@ internal sealed class CoreAppFixture : IDisposable
 
     public Task<MailtideApp> OpenAppAsync() =>
         MailtideApp.OpenAsync(_appDataDirectory, SecureStorage, OAuth, Imap, Smtp);
+
+    public async Task<MailtideApp> OpenAppAsync(DbCommandInterceptor interceptor)
+    {
+        Directory.CreateDirectory(_appDataDirectory);
+        var options = new DbContextOptionsBuilder<MailtideDbContext>()
+            .UseSqlite($"Data Source={Path.Combine(_appDataDirectory, "mailtide.db")};Pooling=False")
+            .AddInterceptors(interceptor).Options;
+        var db = new MailtideDbContext(options);
+        await StoreMigrator.ApplyAsync(db, CancellationToken.None);
+        return new MailtideApp(_appDataDirectory, SecureStorage, OAuth, Imap, Smtp, db);
+    }
 
     public void Dispose()
     {

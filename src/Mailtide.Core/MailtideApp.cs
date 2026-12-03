@@ -38,7 +38,7 @@ public sealed partial class MailtideApp : IAsyncDisposable
     private Task? _foregroundTask;
     public static readonly TimeSpan DefaultForegroundSyncInterval = TimeSpan.FromMinutes(5);
 
-    private MailtideApp(
+    internal MailtideApp(
         string appDataDirectory,
         ISecureStorage secureStorage,
         IOAuthClient oauthClient,
@@ -725,27 +725,16 @@ public sealed partial class MailtideApp : IAsyncDisposable
         await _dbGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            var records = await _db.Mailboxes
-                .AsNoTracking()
+            return await _db.Mailboxes.AsNoTracking()
                 .Where(m => m.AccountId == accountId)
                 .OrderBy(m => m.Name)
-                .ToListAsync(cancellationToken)
-                .ConfigureAwait(false);
-
-            var unreadByMailbox = await _db.Messages
-                .AsNoTracking()
-                .Where(m => m.AccountId == accountId && !m.IsRead)
-                .GroupBy(m => m.MailboxId)
-                .Select(g => new { MailboxId = g.Key, Count = g.Count() })
-                .ToDictionaryAsync(g => g.MailboxId, g => g.Count, cancellationToken)
-                .ConfigureAwait(false);
-
-            return records
                 .Select(m => new MailboxInfo(m.Id, m.AccountId, m.Name, m.Path, m.Role)
                 {
-                    UnreadCount = unreadByMailbox.GetValueOrDefault(m.Id),
+                    UnreadCount = _db.Messages.Count(message =>
+                        message.AccountId == accountId && message.MailboxId == m.Id
+                        && message.IsRead == EF.Parameter(false)),
                 })
-                .ToList();
+                .ToListAsync(cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -761,19 +750,9 @@ public sealed partial class MailtideApp : IAsyncDisposable
         await _dbGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            var records = await _db.Messages
-                .AsNoTracking()
-                .Where(m => m.AccountId == accountId && m.MailboxId == mailboxId)
-                .ToListAsync(cancellationToken)
-                .ConfigureAwait(false);
-
-            var attachments = await AttachmentMessageIdsAsync(records, cancellationToken)
-                .ConfigureAwait(false);
-            return records
-                .OrderByDescending(m => m.ReceivedAt)
-                .ThenBy(m => m.Subject)
-                .Select(record => ToMessageInfo(record, attachments))
-                .ToList();
+            var messages = _db.Messages.Where(m => m.AccountId == accountId && m.MailboxId == mailboxId);
+            var headers = await MessageHeaders(messages).ToListAsync(cancellationToken).ConfigureAwait(false);
+            return OrderMessages(headers);
         }
         finally
         {
@@ -789,14 +768,9 @@ public sealed partial class MailtideApp : IAsyncDisposable
         await _dbGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            var records = await _db.Messages
-                .AsNoTracking()
-                .Where(m => m.AccountId == accountId && m.MailboxId == mailboxId)
-                .ToListAsync(cancellationToken)
-                .ConfigureAwait(false);
-            var attachments = await AttachmentMessageIdsAsync(records, cancellationToken)
-                .ConfigureAwait(false);
-            return ReplyThreadIndex.Group(records, record => ToMessageInfo(record, attachments));
+            var messages = _db.Messages.Where(m => m.AccountId == accountId && m.MailboxId == mailboxId);
+            var headers = await MessageHeaders(messages).ToListAsync(cancellationToken).ConfigureAwait(false);
+            return ReplyThreadIndex.Group(headers);
         }
         finally
         {
@@ -814,31 +788,9 @@ public sealed partial class MailtideApp : IAsyncDisposable
         await _dbGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            var inboxMailboxIds = await _db.Mailboxes
-                .AsNoTracking()
-                .Where(m => m.Role == MailboxRole.Inbox)
-                .Select(m => m.Id)
-                .ToListAsync(cancellationToken)
-                .ConfigureAwait(false);
-
-            if (inboxMailboxIds.Count == 0)
-            {
-                return [];
-            }
-
-            var records = await _db.Messages
-                .AsNoTracking()
-                .Where(m => inboxMailboxIds.Contains(m.MailboxId))
-                .ToListAsync(cancellationToken)
-                .ConfigureAwait(false);
-
-            var attachments = await AttachmentMessageIdsAsync(records, cancellationToken)
-                .ConfigureAwait(false);
-            return records
-                .OrderByDescending(m => m.ReceivedAt)
-                .ThenBy(m => m.Subject)
-                .Select(record => ToMessageInfo(record, attachments))
-                .ToList();
+            var headers = await MessageHeaders(UnifiedInboxMessages())
+                .ToListAsync(cancellationToken).ConfigureAwait(false);
+            return OrderMessages(headers);
         }
         finally
         {
@@ -852,26 +804,9 @@ public sealed partial class MailtideApp : IAsyncDisposable
         await _dbGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            var inboxMailboxIds = await _db.Mailboxes
-                .AsNoTracking()
-                .Where(m => m.Role == MailboxRole.Inbox)
-                .Select(m => m.Id)
-                .ToListAsync(cancellationToken)
-                .ConfigureAwait(false);
-
-            if (inboxMailboxIds.Count == 0)
-            {
-                return [];
-            }
-
-            var records = await _db.Messages
-                .AsNoTracking()
-                .Where(m => inboxMailboxIds.Contains(m.MailboxId))
-                .ToListAsync(cancellationToken)
-                .ConfigureAwait(false);
-            var attachments = await AttachmentMessageIdsAsync(records, cancellationToken)
-                .ConfigureAwait(false);
-            return ReplyThreadIndex.Group(records, record => ToMessageInfo(record, attachments));
+            var headers = await MessageHeaders(UnifiedInboxMessages())
+                .ToListAsync(cancellationToken).ConfigureAwait(false);
+            return ReplyThreadIndex.Group(headers);
         }
         finally
         {
@@ -2098,54 +2033,21 @@ public sealed partial class MailtideApp : IAsyncDisposable
         return accessToken;
     }
 
-    private async Task<HashSet<Guid>> AttachmentMessageIdsAsync(
-        IReadOnlyCollection<MessageRecord> records,
-        CancellationToken cancellationToken)
+    private IQueryable<MessageRecord> UnifiedInboxMessages()
     {
-        if (records.Count == 0)
-        {
-            return [];
-        }
-
-        var messageIds = records.Select(record => record.Id).ToList();
-        var matches = await _db.Attachments
-            .AsNoTracking()
-            .Where(attachment => messageIds.Contains(attachment.MessageId))
-            .Select(attachment => attachment.MessageId)
-            .Distinct()
-            .ToListAsync(cancellationToken)
-            .ConfigureAwait(false);
-        return matches.ToHashSet();
+        var inboxIds = _db.Mailboxes.Where(m => m.Role == MailboxRole.Inbox).Select(m => m.Id);
+        return _db.Messages.Where(m => inboxIds.Contains(m.MailboxId));
     }
 
-    private static MessageInfo ToMessageInfo(MessageRecord record) =>
-        ToMessageInfo(record, attachmentMessageIds: null);
+    private IQueryable<MessageHeader> MessageHeaders(IQueryable<MessageRecord> messages) =>
+        messages.AsNoTracking().Select(m => new MessageHeader(
+            m.Id, m.AccountId, m.MailboxId, m.RemoteId, m.Subject, m.FromAddress, m.ReceivedAt,
+            m.IsRead, m.IsFlagged, m.PreviewText, m.ToAddresses, m.CcAddresses, m.BccAddresses,
+            m.ReplyToAddresses, m.InternetMessageId, m.ReferencesJson, m.SizeBytes,
+            _db.Attachments.Any(a => a.MessageId == m.Id)));
 
-    private static MessageInfo ToMessageInfo(
-        MessageRecord record,
-        HashSet<Guid>? attachmentMessageIds) =>
-        new(
-            record.Id,
-            record.AccountId,
-            record.MailboxId,
-            record.RemoteId,
-            record.Subject,
-            record.FromAddress,
-            record.ReceivedAt,
-            record.IsRead,
-            record.IsFlagged)
-        {
-            Preview = MessagePreview.FromBodyText(
-                string.IsNullOrWhiteSpace(record.BodyText)
-                    ? HtmlText.Strip(record.BodyHtml)
-                    : record.BodyText),
-            ToAddresses = PackedStringList.Decode(record.ToAddresses),
-            CcAddresses = PackedStringList.Decode(record.CcAddresses),
-            BccAddresses = PackedStringList.Decode(record.BccAddresses),
-            ReplyToAddresses = PackedStringList.Decode(record.ReplyToAddresses),
-            HasAttachments = attachmentMessageIds?.Contains(record.Id) == true,
-            SizeBytes = record.SizeBytes,
-            InternetMessageId = record.InternetMessageId,
-        };
-
+    private static IReadOnlyList<MessageInfo> OrderMessages(
+        IEnumerable<MessageHeader> headers, Dictionary<Guid, string>? snippets = null) =>
+        headers.OrderByDescending(m => m.ReceivedAt).ThenBy(m => m.Subject)
+            .Select(m => m.ToInfo(snippets?.GetValueOrDefault(m.Id))).ToList();
 }

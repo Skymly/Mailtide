@@ -31,6 +31,7 @@ public sealed class CopyMessageTests
         var copied = (await app.ListMessagesAsync(account.Id, archive.Id)).Single();
         Assert.AreEqual(copyId, copied.Id);
         Assert.AreNotEqual(original.Id, copied.Id);
+        Assert.AreEqual(original.Preview, copied.Preview);
         Assert.AreEqual("File me", copied.Subject);
         Assert.HasCount(1, await app.ListUnifiedInboxAsync());
     }

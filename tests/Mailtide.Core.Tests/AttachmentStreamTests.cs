@@ -268,6 +268,10 @@ public sealed class AttachmentStreamTests
         using var fixture = new CoreAppFixture();
         Directory.CreateDirectory(fixture.AppDataDirectory);
         var path = Path.Combine(fixture.AppDataDirectory, "mailtide.db");
+        // Populate the other V6 store tables needed by subsequent migrations.
+        await using (var app = await fixture.OpenAppAsync())
+        {
+        }
         var attachmentId = "11111111-1111-1111-1111-111111111111";
         await using (var seed = new SqliteConnection($"Data Source={path};Pooling=False"))
         {
@@ -275,11 +279,8 @@ public sealed class AttachmentStreamTests
             await using var command = seed.CreateCommand();
             command.CommandText =
                 """
-                CREATE TABLE SchemaVersion (
-                    Id INTEGER NOT NULL PRIMARY KEY CHECK (Id = 1),
-                    Version INTEGER NOT NULL
-                );
-                INSERT INTO SchemaVersion (Id, Version) VALUES (1, 6);
+                UPDATE SchemaVersion SET Version=6;
+                DROP TABLE Attachments;
                 CREATE TABLE Attachments (
                     Id TEXT NOT NULL PRIMARY KEY,
                     AccountId TEXT NOT NULL,

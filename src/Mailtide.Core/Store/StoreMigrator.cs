@@ -1,4 +1,6 @@
+using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Storage;
 
 namespace Mailtide.Core.Store;
 
@@ -8,7 +10,7 @@ namespace Mailtide.Core.Store;
 /// </summary>
 internal static class StoreMigrator
 {
-    public const int CurrentVersion = 8;
+    public const int CurrentVersion = 9;
 
     public static async Task ApplyAsync(MailtideDbContext db, CancellationToken cancellationToken)
     {
@@ -87,6 +89,17 @@ internal static class StoreMigrator
             {
                 await ApplyV8Async(db, cancellationToken).ConfigureAwait(false);
                 await SetVersionAsync(db, 8, cancellationToken).ConfigureAwait(false);
+            }
+
+            if (version < 9)
+            {
+                await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+                if (await ReadVersionAsync(db, cancellationToken).ConfigureAwait(false) < 9)
+                {
+                    await ApplyV9Async(db, cancellationToken).ConfigureAwait(false);
+                    await SetVersionAsync(db, 9, cancellationToken).ConfigureAwait(false);
+                }
+                await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
             }
         }
         finally
@@ -324,7 +337,7 @@ internal static class StoreMigrator
                 """,
                 cancellationToken)
             .ConfigureAwait(false);
-        await MessageSearchIndex.RebuildAllAsync(db, cancellationToken).ConfigureAwait(false);
+        // V9 builds the current search indexes after all legacy columns exist.
     }
 
     private static async Task ApplyV3Async(MailtideDbContext db, CancellationToken cancellationToken)
@@ -411,6 +424,38 @@ internal static class StoreMigrator
             .ConfigureAwait(false);
     }
 
+    private static async Task ApplyV9Async(MailtideDbContext db, CancellationToken cancellationToken)
+    {
+        await AddColumnIfMissingAsync(db, "Messages", "PreviewText", "TEXT NOT NULL DEFAULT ''", cancellationToken)
+            .ConfigureAwait(false);
+        await ExecuteAsync(db, """
+            CREATE INDEX IF NOT EXISTS IX_Messages_AccountId_MailboxId_IsRead ON Messages(AccountId, MailboxId, IsRead);
+            CREATE INDEX IF NOT EXISTS IX_Messages_MailboxId ON Messages(MailboxId);
+            CREATE INDEX IF NOT EXISTS IX_Attachments_MessageId ON Attachments(MessageId);
+            CREATE INDEX IF NOT EXISTS IX_Mailboxes_Role ON Mailboxes(Role);
+            """, cancellationToken).ConfigureAwait(false);
+        await MessageSearchIndex.RebuildAllAsync(db, cancellationToken).ConfigureAwait(false);
+
+        // Reuse the HTML stripped during the rebuild. SQLite invokes the preview
+        // function once per row, without accumulating Message bodies in managed memory.
+        var connection = (SqliteConnection)db.Database.GetDbConnection();
+        connection.CreateFunction<string?, string?, string>("mailtide_preview",
+            (plain, htmlText) => MessagePreview.FromBodyText(string.IsNullOrWhiteSpace(plain) ? htmlText : plain));
+        try
+        {
+            await ExecuteAsync(db, """
+                UPDATE Messages SET PreviewText = (
+                    SELECT mailtide_preview(f.BodyText, f.HtmlText)
+                    FROM MessageSearchKeys k JOIN MessageFts f ON f.rowid=k.SearchId
+                    WHERE k.MessageId=Messages.Id)
+                """, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            connection.CreateFunction<string?, string?, string>("mailtide_preview", null);
+        }
+    }
+
     public static async Task AddColumnIfMissingAsync(
 
         MailtideDbContext db,
@@ -435,6 +480,7 @@ internal static class StoreMigrator
     {
         var connection = db.Database.GetDbConnection();
         await using var command = connection.CreateCommand();
+        command.Transaction = db.Database.CurrentTransaction?.GetDbTransaction();
         command.CommandText = "SELECT Version FROM SchemaVersion WHERE Id = 1";
         var result = await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
         return result is null or DBNull ? 0 : Convert.ToInt32(result);
@@ -457,6 +503,7 @@ internal static class StoreMigrator
     {
         var connection = db.Database.GetDbConnection();
         await using var command = connection.CreateCommand();
+        command.Transaction = db.Database.CurrentTransaction?.GetDbTransaction();
         command.CommandText = $"SELECT 1 FROM pragma_table_info('{table}') WHERE name = @name LIMIT 1";
         var parameter = command.CreateParameter();
         parameter.ParameterName = "@name";

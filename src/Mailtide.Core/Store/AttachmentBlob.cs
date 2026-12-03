@@ -21,7 +21,20 @@ internal static class AttachmentBlob
             "blobs",
             attachmentId.ToString("D"));
         var absolutePath = Path.Combine(appDataDirectory, blobRelativePath);
-        var wrote = await TryWriteAsync(remote, absolutePath, cancellationToken).ConfigureAwait(false);
+        bool wrote;
+        try
+        {
+            wrote = await TryWriteAsync(remote, absolutePath, cancellationToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            // The caller cannot track this unique path for rollback until StoreAsync returns.
+            if (File.Exists(absolutePath))
+            {
+                File.Delete(absolutePath);
+            }
+            throw;
+        }
         return new AttachmentRecord
         {
             Id = attachmentId,
@@ -33,6 +46,18 @@ internal static class AttachmentBlob
             ContentId = remote.ContentId,
             ContentOmitted = !wrote,
         };
+    }
+
+    internal static void DeleteFiles(string appDataDirectory, IEnumerable<string> relativePaths)
+    {
+        foreach (var path in relativePaths)
+        {
+            var absolutePath = Path.Combine(appDataDirectory, path);
+            if (File.Exists(absolutePath))
+            {
+                File.Delete(absolutePath);
+            }
+        }
     }
 
     internal static async Task<bool> TryWriteAsync(

@@ -75,6 +75,38 @@ public sealed class SearchMessagesTests
         Assert.AreEqual(bob.Id, hits.Single().AccountId);
     }
 
+    [TestMethod]
+    public async Task Search_preserves_prefix_and_literal_substrings_and_centers_HTML_only_snippets()
+    {
+        using var fixture = new CoreAppFixture();
+        fixture.Imap.SeedMailboxes(new RemoteMailbox("INBOX", "INBOX", MailboxRole.Inbox));
+        var newsletter = "Newsletter " + new string('x', 120) + " keyword " + new string('z', 100);
+        fixture.Imap.SeedMessages("INBOX",
+            Message("1", "Newsletter", "a@example.org", " \t", "<p>" + newsletter + "</p>"),
+            Message("2", "Reminder", "b@example.org", "UnbrokenPAYment, 東京中文郵件 and abc_%'xyz. Café résumé"),
+            Message("3", "Tomorrow", "c@example.org", "abcX%Yxyz"));
+        await using var app = await fixture.OpenAppAsync();
+        var account = await app.AddManualAccountAsync(ValidDraft());
+        await app.SyncNowAsync(account.Id);
+        var box = (await app.ListMailboxesAsync(account.Id)).Single().Id;
+
+        var preview = MessagePreview.FromBodyText(newsletter, "keyword");
+        Assert.StartsWith("…", preview);
+        Assert.Contains("keyword", preview);
+        Assert.AreEqual(preview, (await app.SearchUnifiedInboxAsync("keyword")).Single().Preview);
+        Assert.AreEqual(preview, (await app.SearchMessagesAsync(account.Id, box, "keyword")).Single().Preview);
+        foreach (var query in new[] { "npaym", "ay", "京中文", "中文", "郵", "_%'", "cafe resu", "Café" })
+        {
+            Assert.AreEqual("2", (await app.SearchUnifiedInboxAsync(query)).Single().RemoteId, query);
+        }
+
+        foreach (var query in new[] { "-npaym", "-中文", "-_%'" })
+        {
+            CollectionAssert.AreEquivalent(new[] { "1", "3" },
+                (await app.SearchUnifiedInboxAsync(query)).Select(m => m.RemoteId).ToArray(), query);
+        }
+    }
+
     private static RemoteMessage Message(
         string remoteId,
         string subject,

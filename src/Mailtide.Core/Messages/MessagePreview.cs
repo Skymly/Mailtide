@@ -1,8 +1,17 @@
+using System.Buffers;
+using System.Text;
+
 namespace Mailtide.Core;
 
 public static class MessagePreview
 {
     public const int MaxLength = 80;
+
+    // The same newline sequences recognized by string.ReplaceLineEndings.
+    private static readonly SearchValues<char> LineEndings = SearchValues.Create("\r\n\f\u0085\u2028\u2029");
+
+    internal static string FromBody(string? bodyText, string? bodyHtml) =>
+        FromBodyText(string.IsNullOrWhiteSpace(bodyText) ? HtmlText.Strip(bodyHtml) : bodyText);
 
     public static string FromBodyText(string? bodyText, string? needle = null)
     {
@@ -11,19 +20,43 @@ public static class MessagePreview
             return string.Empty;
         }
 
+        if (string.IsNullOrWhiteSpace(needle))
+        {
+            // Removing quoted history only drops a suffix. The first line is
+            // identical even when the entire Message is quoted.
+            var line = bodyText.AsSpan();
+            var end = line.IndexOfAny(LineEndings);
+            return FirstLineSnippet(end < 0 ? line : line[..end]);
+        }
+
         var visible = MessageQuote.Split(bodyText).Visible;
-        if (string.IsNullOrWhiteSpace(visible))
-        {
-            visible = bodyText;
-        }
+        return Snippet(string.IsNullOrWhiteSpace(visible) ? bodyText : visible, MaxLength, needle);
+    }
 
-        if (!string.IsNullOrWhiteSpace(needle))
+    private static string FirstLineSnippet(ReadOnlySpan<char> line)
+    {
+        var result = new StringBuilder(Math.Min(line.Length, MaxLength));
+        var space = false;
+        foreach (var character in line)
         {
-            return Snippet(visible, MaxLength, needle);
-        }
+            if (char.IsWhiteSpace(character))
+            {
+                space = result.Length > 0;
+                continue;
+            }
 
-        var line = visible.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n')[0];
-        return Snippet(line, MaxLength);
+            if (space && result.Length < MaxLength)
+            {
+                result.Append(' ');
+            }
+            if (result.Length == MaxLength)
+            {
+                return result.ToString().TrimEnd() + "…";
+            }
+            result.Append(character);
+            space = false;
+        }
+        return result.ToString();
     }
 
     public static string Snippet(string? text, int maxLength = MaxLength, string? needle = null)

@@ -113,6 +113,37 @@ internal sealed class RemoteSnapshotSync
         IReadOnlyList<RemoteMailboxSnapshot> snapshot,
         CancellationToken cancellationToken)
     {
+        var newBlobs = new List<string>();
+        var removedBlobs = new List<string>();
+        IReadOnlyList<InboxArrival> arrivals;
+        await using var transaction = await _db.Database.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            arrivals = await PersistSnapshotAsync(accountId, snapshot, newBlobs, removedBlobs, cancellationToken)
+                .ConfigureAwait(false);
+            await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            AttachmentBlob.DeleteFiles(_appDataDirectory, newBlobs);
+            throw;
+        }
+        finally
+        {
+            _db.ChangeTracker.Clear();
+        }
+
+        AttachmentBlob.DeleteFiles(_appDataDirectory, removedBlobs);
+        return arrivals;
+    }
+
+    private async Task<IReadOnlyList<InboxArrival>> PersistSnapshotAsync(
+        Guid accountId,
+        IReadOnlyList<RemoteMailboxSnapshot> snapshot,
+        List<string> newBlobs,
+        List<string> removedBlobs,
+        CancellationToken cancellationToken)
+    {
         var existingMailboxes = await _db.Mailboxes
             .Where(m => m.AccountId == accountId)
             .ToListAsync(cancellationToken)
@@ -137,11 +168,6 @@ internal sealed class RemoteSnapshotSync
             .ToListAsync(cancellationToken)
             .ConfigureAwait(false);
 
-        var existingAttachments = await _db.Attachments
-            .Where(a => a.AccountId == accountId)
-            .ToListAsync(cancellationToken)
-            .ConfigureAwait(false);
-
         var existingInboxMailboxIds = existingMailboxes
             .Where(m => m.Role == MailboxRole.Inbox)
             .Select(m => m.Id)
@@ -155,6 +181,8 @@ internal sealed class RemoteSnapshotSync
         var arrivals = new List<InboxArrival>();
         var seenMailboxIds = new HashSet<Guid>();
         var seenMessageIds = new HashSet<Guid>();
+        var invalidatedMailboxes = new HashSet<Guid>();
+        var byMailbox = existingMessages.ToLookup(m => m.MailboxId);
         var searchUpserts = new List<MessageRecord>();
         var envelopeUpdates = new List<(Guid Id, string Subject, string FromAddress)>();
 
@@ -177,18 +205,15 @@ internal sealed class RemoteSnapshotSync
             }
             else
             {
-                var hasLocalMapping = existingMessages.Exists(m => m.MailboxId == mailbox.Id);
+                var hasLocalMapping = byMailbox.Contains(mailbox.Id);
                 if (UidValidityChanged(
                     mailbox.UidValidity,
                     entry.Mailbox.UidValidity,
                     hasLocalMapping))
                 {
-                    await InvalidateMailboxMessagesAsync(
-                            mailbox.Id,
-                            existingMessages,
-                            existingAttachments,
-                            cancellationToken)
-                        .ConfigureAwait(false);
+                    invalidatedMailboxes.Add(mailbox.Id);
+                    await DeleteMessagesAsync(_db.Messages.Where(m => m.MailboxId == mailbox.Id),
+                            removedBlobs, cancellationToken).ConfigureAwait(false);
                 }
 
                 mailbox.Name = entry.Mailbox.Name;
@@ -201,14 +226,12 @@ internal sealed class RemoteSnapshotSync
 
             seenMailboxIds.Add(mailbox.Id);
 
-            var messagesByRemote = existingMessages
-                .Where(m => m.MailboxId == mailbox.Id)
+            var messagesByRemote = invalidatedMailboxes.Contains(mailbox.Id) ? [] : byMailbox[mailbox.Id]
                 .ToDictionary(m => m.RemoteId, StringComparer.Ordinal);
 
             foreach (var summary in entry.Summaries)
             {
                 entry.FetchedByRemoteId.TryGetValue(summary.RemoteId, out var fetched);
-                Guid seenId;
                 if (!messagesByRemote.TryGetValue(summary.RemoteId, out var known))
                 {
                     if (fetched is null)
@@ -230,6 +253,7 @@ internal sealed class RemoteSnapshotSync
                         IsFlagged = summary.IsFlagged,
                         BodyText = fetched.BodyText,
                         BodyHtml = fetched.BodyHtml,
+                        PreviewText = MessagePreview.FromBody(fetched.BodyText, fetched.BodyHtml),
                         InternetMessageId = fetched.InternetMessageId,
                         ReferencesJson = PackedStringList.Encode(fetched.References),
                         ToAddresses = PackedStringList.Encode(fetched.ToAddresses),
@@ -239,18 +263,6 @@ internal sealed class RemoteSnapshotSync
                         SizeBytes = fetched.SizeBytes != 0 ? fetched.SizeBytes : summary.SizeBytes,
                     };
                     _db.Messages.Add(inserted);
-                    existingMessages.Add(new KnownMessageRow
-                    {
-                        Id = inserted.Id,
-                        MailboxId = inserted.MailboxId,
-                        RemoteId = inserted.RemoteId,
-                        Subject = inserted.Subject,
-                        FromAddress = inserted.FromAddress,
-                        ReceivedAt = inserted.ReceivedAt,
-                        IsRead = inserted.IsRead,
-                        IsFlagged = inserted.IsFlagged,
-                        SizeBytes = inserted.SizeBytes,
-                    });
                     searchUpserts.Add(inserted);
                     if (mailbox.Role == MailboxRole.Inbox
                         && existingInboxMailboxIds.Contains(mailbox.Id)
@@ -267,23 +279,34 @@ internal sealed class RemoteSnapshotSync
 
                     foreach (var remoteAttachment in fetched.Attachments)
                     {
-                        _db.Attachments.Add(await AttachmentBlob
+                        var attachment = await AttachmentBlob
                             .StoreAsync(
                                 accountId,
                                 messageId,
                                 remoteAttachment,
                                 _appDataDirectory,
                                 cancellationToken)
-                            .ConfigureAwait(false));
+                            .ConfigureAwait(false);
+                        _db.Attachments.Add(attachment);
+                        if (!attachment.ContentOmitted)
+                        {
+                            newBlobs.Add(attachment.BlobRelativePath);
+                        }
                     }
-
-                    seenId = inserted.Id;
                 }
                 else
                 {
                     var sizeBytes = fetched is { SizeBytes: not 0 } ? fetched.SizeBytes : summary.SizeBytes;
                     var envelopeChanged = !string.Equals(known.Subject, summary.Subject, StringComparison.Ordinal)
                         || !string.Equals(known.FromAddress, summary.FromAddress, StringComparison.Ordinal);
+                    if (fetched is null && !envelopeChanged && known.IsRead == summary.IsRead
+                        && known.IsFlagged == summary.IsFlagged && known.ReceivedAt.EqualsExact(summary.ReceivedAt)
+                        && known.SizeBytes == sizeBytes)
+                    {
+                        seenMessageIds.Add(known.Id);
+                        continue;
+                    }
+
                     if (fetched is null)
                     {
                         await _db.Messages
@@ -315,6 +338,7 @@ internal sealed class RemoteSnapshotSync
                                     .SetProperty(m => m.FromAddress, summary.FromAddress)
                                     .SetProperty(m => m.ReceivedAt, summary.ReceivedAt)
                                     .SetProperty(m => m.SizeBytes, sizeBytes)
+                                    .SetProperty(m => m.PreviewText, MessagePreview.FromBody(fetched.BodyText, fetched.BodyHtml))
                                     .SetProperty(m => m.BodyText, fetched.BodyText)
                                     .SetProperty(m => m.BodyHtml, fetched.BodyHtml)
                                     .SetProperty(m => m.InternetMessageId, fetched.InternetMessageId)
@@ -341,36 +365,17 @@ internal sealed class RemoteSnapshotSync
                         });
                     }
 
-                    seenId = known.Id;
+                    seenMessageIds.Add(known.Id);
                 }
-
-                seenMessageIds.Add(seenId);
             }
         }
 
-        var messagesToRemove = existingMessages
-            .Where(m => !seenMessageIds.Contains(m.Id))
-            .ToList();
-        var removedMessageIds = messagesToRemove.Select(m => m.Id).ToHashSet();
-        var attachmentsToRemove = existingAttachments
-            .Where(a => removedMessageIds.Contains(a.MessageId))
-            .ToList();
-
-        foreach (var attachment in attachmentsToRemove)
+        var removedIds = existingMessages
+            .Where(m => !invalidatedMailboxes.Contains(m.MailboxId) && !seenMessageIds.Contains(m.Id))
+            .Select(m => m.Id);
+        foreach (var batch in removedIds.Chunk(400))
         {
-            var blobAbsolutePath = Path.Combine(_appDataDirectory, attachment.BlobRelativePath);
-            if (File.Exists(blobAbsolutePath))
-            {
-                File.Delete(blobAbsolutePath);
-            }
-        }
-
-        _db.Attachments.RemoveRange(attachmentsToRemove);
-        if (removedMessageIds.Count > 0)
-        {
-            await _db.Messages
-                .Where(m => removedMessageIds.Contains(m.Id))
-                .ExecuteDeleteAsync(cancellationToken)
+            await DeleteMessagesAsync(_db.Messages.Where(m => batch.Contains(m.Id)), removedBlobs, cancellationToken)
                 .ConfigureAwait(false);
         }
 
@@ -378,81 +383,42 @@ internal sealed class RemoteSnapshotSync
 
         await _db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
 
-        await _db.Database.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
-        try
+        if (searchUpserts.Count > 0)
         {
-            foreach (var removed in messagesToRemove)
-            {
-                await MessageSearchIndex
-                    .DeleteAsync(_db, removed.Id, cancellationToken)
-                    .ConfigureAwait(false);
-            }
-
+            using var upsert = MessageSearchIndex.CreateUpsertCommand(_db);
             foreach (var message in searchUpserts)
             {
-                await MessageSearchIndex
-                    .UpsertAsync(
-                        _db,
-                        message.Id,
-                        message.Subject,
-                        message.FromAddress,
-                        message.BodyText,
-                        message.BodyHtml,
-                        cancellationToken)
-                    .ConfigureAwait(false);
-            }
-
-            foreach (var update in envelopeUpdates)
-            {
-                await MessageSearchIndex
-                    .UpdateEnvelopeAsync(
-                        _db,
-                        update.Id,
-                        update.Subject,
-                        update.FromAddress,
-                        cancellationToken)
-                    .ConfigureAwait(false);
+                await MessageSearchIndex.UpsertAsync(upsert, message, cancellationToken).ConfigureAwait(false);
             }
         }
-        finally
+
+        foreach (var update in envelopeUpdates)
         {
-            await _db.Database.CloseConnectionAsync().ConfigureAwait(false);
+            await MessageSearchIndex
+                .UpdateEnvelopeAsync(
+                    _db,
+                    update.Id,
+                    update.Subject,
+                    update.FromAddress,
+                    cancellationToken)
+                .ConfigureAwait(false);
         }
 
         return arrivals;
     }
 
-    private async Task InvalidateMailboxMessagesAsync(
-        Guid mailboxId,
-        List<KnownMessageRow> existingMessages,
-        List<AttachmentRecord> existingAttachments,
+    private async Task DeleteMessagesAsync(
+        IQueryable<MessageRecord> messages,
+        List<string> removedBlobs,
         CancellationToken cancellationToken)
     {
-        var doomedIds = existingMessages
-            .Where(m => m.MailboxId == mailboxId)
-            .Select(m => m.Id)
-            .ToHashSet();
-        var attachments = existingAttachments.Where(a => doomedIds.Contains(a.MessageId)).ToList();
-        foreach (var attachment in attachments)
-        {
-            var blobAbsolutePath = Path.Combine(_appDataDirectory, attachment.BlobRelativePath);
-            if (File.Exists(blobAbsolutePath))
-            {
-                File.Delete(blobAbsolutePath);
-            }
-        }
-
-        _db.Attachments.RemoveRange(attachments);
-        if (doomedIds.Count > 0)
-        {
-            await _db.Messages
-                .Where(m => doomedIds.Contains(m.Id))
-                .ExecuteDeleteAsync(cancellationToken)
-                .ConfigureAwait(false);
-        }
-
-        existingAttachments.RemoveAll(a => doomedIds.Contains(a.MessageId));
-        existingMessages.RemoveAll(m => m.MailboxId == mailboxId);
+        var ids = messages.Select(m => m.Id);
+        var attachments = _db.Attachments.Where(a => ids.Contains(a.MessageId));
+        removedBlobs.AddRange(await attachments.Where(a => !a.ContentOmitted)
+            .Select(a => a.BlobRelativePath).ToListAsync(cancellationToken).ConfigureAwait(false));
+        await attachments.ExecuteDeleteAsync(cancellationToken).ConfigureAwait(false);
+        // The V9 delete trigger removes both search entries in the same transaction.
+        await messages.ExecuteDeleteAsync(cancellationToken).ConfigureAwait(false);
     }
 
     public static bool UidValidityChanged(

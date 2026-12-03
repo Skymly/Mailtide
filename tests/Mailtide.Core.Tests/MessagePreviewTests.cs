@@ -22,6 +22,21 @@ public sealed class MessagePreviewTests
     }
 
     [TestMethod]
+    public void Cached_preview_preserves_quote_newline_and_whitespace_boundaries()
+    {
+        foreach (var ending in new[] { "\r\n", "\n", "\r", "\f", "\u0085", "\u2028", "\u2029" })
+        {
+            Assert.AreEqual("first", MessagePreview.FromBodyText(" first  " + ending + "second"));
+        }
+        Assert.AreEqual(string.Empty, MessagePreview.FromBodyText("\n> quoted"));
+        Assert.AreEqual("> quoted", MessagePreview.FromBodyText("> quoted\n> another"));
+        Assert.AreEqual("first word", MessagePreview.FromBodyText("first\t\u00a0word\nOn Monday Alice wrote:\n>sent"));
+        var prefix = new string('a', MessagePreview.MaxLength - 1);
+        Assert.AreEqual(prefix + "…", MessagePreview.FromBodyText(prefix + "   b"));
+        Assert.AreEqual(prefix, MessagePreview.FromBodyText(prefix + "   "));
+    }
+
+    [TestMethod]
     public async Task ListMessages_includes_Preview_from_BodyText()
     {
         using var fixture = new CoreAppFixture();

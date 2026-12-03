@@ -252,28 +252,29 @@ public sealed partial class MailtideApp
                 }
 
                 var copyId = Guid.NewGuid();
-                _db.Messages.Add(
-                    new MessageRecord
-                    {
-                        Id = copyId,
-                        AccountId = message.AccountId,
-                        MailboxId = destinationId,
-                        RemoteId = copiedRemoteId,
-                        Subject = message.Subject,
-                        FromAddress = message.FromAddress,
-                        ReceivedAt = message.ReceivedAt,
-                        IsRead = message.IsRead,
-                        IsFlagged = message.IsFlagged,
-                        BodyText = message.BodyText,
-                        BodyHtml = message.BodyHtml,
-                        ToAddresses = message.ToAddresses,
-                        CcAddresses = message.CcAddresses,
-                        BccAddresses = message.BccAddresses,
-                        ReplyToAddresses = message.ReplyToAddresses,
-                        InternetMessageId = message.InternetMessageId,
-                        ReferencesJson = message.ReferencesJson,
-                        SizeBytes = message.SizeBytes,
-                    });
+                var copy = new MessageRecord
+                {
+                    Id = copyId,
+                    AccountId = message.AccountId,
+                    MailboxId = destinationId,
+                    RemoteId = copiedRemoteId,
+                    Subject = message.Subject,
+                    FromAddress = message.FromAddress,
+                    ReceivedAt = message.ReceivedAt,
+                    IsRead = message.IsRead,
+                    IsFlagged = message.IsFlagged,
+                    BodyText = message.BodyText,
+                    BodyHtml = message.BodyHtml,
+                    PreviewText = message.PreviewText,
+                    ToAddresses = message.ToAddresses,
+                    CcAddresses = message.CcAddresses,
+                    BccAddresses = message.BccAddresses,
+                    ReplyToAddresses = message.ReplyToAddresses,
+                    InternetMessageId = message.InternetMessageId,
+                    ReferencesJson = message.ReferencesJson,
+                    SizeBytes = message.SizeBytes,
+                };
+                _db.Messages.Add(copy);
 
                 var attachments = await _db.Attachments
                     .AsNoTracking()
@@ -324,26 +325,7 @@ public sealed partial class MailtideApp
                         });
                 }
 
-                await _db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
-                await _db.Database.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
-                try
-                {
-                    await MessageSearchIndex
-                        .UpsertAsync(
-                            _db,
-                            copyId,
-                            message.Subject,
-                            message.FromAddress,
-                            message.BodyText,
-                            message.BodyHtml,
-                            cancellationToken)
-                        .ConfigureAwait(false);
-                }
-                finally
-                {
-                    await _db.Database.CloseConnectionAsync().ConfigureAwait(false);
-                }
-
+                await SaveIndexedMessageAsync(copy, cancellationToken).ConfigureAwait(false);
                 return copyId;
             }
             finally

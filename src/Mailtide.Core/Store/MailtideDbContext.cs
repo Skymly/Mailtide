@@ -47,6 +47,7 @@ internal sealed class MailtideDbContext : DbContext
         mailbox.Property(m => m.Path).IsRequired();
         mailbox.Property(m => m.Role).HasConversion<string>();
         mailbox.HasIndex(m => new { m.AccountId, m.Path }).IsUnique();
+        mailbox.HasIndex(m => m.Role);
 
         var message = modelBuilder.Entity<MessageRecord>();
         message.ToTable("Messages");
@@ -55,11 +56,14 @@ internal sealed class MailtideDbContext : DbContext
         message.Property(m => m.Subject).IsRequired();
         message.Property(m => m.FromAddress).IsRequired();
         message.Property(m => m.BodyText).IsRequired();
+        message.Property(m => m.PreviewText).HasDefaultValue(string.Empty);
         message.Property(m => m.ToAddresses).IsRequired();
         message.Property(m => m.CcAddresses).IsRequired();
         message.Property(m => m.BccAddresses).IsRequired();
         message.Property(m => m.ReplyToAddresses).IsRequired();
         message.HasIndex(m => new { m.AccountId, m.MailboxId, m.RemoteId }).IsUnique();
+        message.HasIndex(m => new { m.AccountId, m.MailboxId, m.IsRead });
+        message.HasIndex(m => m.MailboxId);
 
         var attachment = modelBuilder.Entity<AttachmentRecord>();
         attachment.ToTable("Attachments");
@@ -68,6 +72,7 @@ internal sealed class MailtideDbContext : DbContext
         attachment.Property(a => a.ContentType).IsRequired();
         attachment.Property(a => a.BlobRelativePath).IsRequired();
         attachment.HasIndex(a => new { a.AccountId, a.MessageId });
+        attachment.HasIndex(a => a.MessageId);
 
         var draft = modelBuilder.Entity<DraftRecord>();
         draft.ToTable("Drafts");

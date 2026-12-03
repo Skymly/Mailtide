@@ -85,14 +85,8 @@ public sealed partial class MailtideApp
         {
             if (!string.IsNullOrEmpty(parsed.InMailboxContains) || parsed.InRole is not null)
             {
-                var mailboxIds = await MailboxIdsMatchingAsync(accountId, parsed, cancellationToken)
+                scoped = await ScopeToMailboxesAsync(scoped, accountId, parsed, cancellationToken)
                     .ConfigureAwait(false);
-                if (mailboxIds.Count == 0)
-                {
-                    return [];
-                }
-
-                scoped = scoped.Where(m => mailboxIds.Contains(m.MailboxId));
             }
             else
             {
@@ -100,7 +94,7 @@ public sealed partial class MailtideApp
             }
         }
 
-        return await ExecuteSearchAsync(scoped, query, cancellationToken).ConfigureAwait(false);
+        return await ExecuteSearchAsync(scoped, parsed, cancellationToken).ConfigureAwait(false);
     }
 
     private async Task<IReadOnlyList<MessageInfo>> SearchUnifiedAsync(
@@ -146,29 +140,17 @@ public sealed partial class MailtideApp
         CancellationToken cancellationToken)
     {
         var parsed = MessageSearch.Parse(query);
-        IQueryable<MessageRecord> scoped;
-        if (parsed.InAnywhere)
+        var scoped = _db.Messages.AsNoTracking();
+        if (!parsed.InAnywhere)
         {
-            scoped = _db.Messages.AsNoTracking();
-        }
-        else
-        {
-            var mailboxIds = await MailboxIdsMatchingAsync(accountId: null, parsed, cancellationToken)
-                .ConfigureAwait(false);
-            if (mailboxIds.Count == 0)
-            {
-                return [];
-            }
-
-            scoped = _db.Messages
-                .AsNoTracking()
-                .Where(m => mailboxIds.Contains(m.MailboxId));
+            scoped = await ScopeToMailboxesAsync(scoped, null, parsed, cancellationToken).ConfigureAwait(false);
         }
 
-        return await ExecuteSearchAsync(scoped, query, cancellationToken).ConfigureAwait(false);
+        return await ExecuteSearchAsync(scoped, parsed, cancellationToken).ConfigureAwait(false);
     }
 
-    private async Task<IReadOnlyList<Guid>> MailboxIdsMatchingAsync(
+    private async Task<IQueryable<MessageRecord>> ScopeToMailboxesAsync(
+        IQueryable<MessageRecord> messages,
         Guid? accountId,
         MessageSearch.Parsed parsed,
         CancellationToken cancellationToken)
@@ -182,52 +164,26 @@ public sealed partial class MailtideApp
         if (string.IsNullOrEmpty(parsed.InMailboxContains))
         {
             var role = parsed.InRole ?? MailboxRole.Inbox;
-            return await query
-                .Where(mailbox => mailbox.Role == role)
-                .Select(mailbox => mailbox.Id)
-                .ToListAsync(cancellationToken)
-                .ConfigureAwait(false);
+            var ids = query.Where(mailbox => mailbox.Role == role).Select(mailbox => mailbox.Id);
+            return messages.Where(m => ids.Contains(m.MailboxId));
         }
 
         var listed = await query
             .Select(mailbox => new { mailbox.Id, mailbox.Name, mailbox.Path })
             .ToListAsync(cancellationToken)
             .ConfigureAwait(false);
-        return listed
+        var matching = listed
             .Where(mailbox => MessageSearch.MailboxMatchesIn(mailbox.Name, mailbox.Path, parsed.InMailboxContains))
             .Select(mailbox => mailbox.Id)
             .ToList();
+        return messages.Where(m => EF.Parameter(matching).Contains(m.MailboxId));
     }
 
     private async Task<IReadOnlyList<MessageInfo>> ExecuteSearchAsync(
         IQueryable<MessageRecord> scoped,
-        string query,
+        MessageSearch.Parsed parsed,
         CancellationToken cancellationToken)
     {
-        var clauses = MessageSearch.OrClauses(query);
-        if (clauses.Count > 1)
-        {
-            var seen = new HashSet<Guid>();
-            var merged = new List<MessageInfo>();
-            foreach (var clause in clauses)
-            {
-                foreach (var item in await ExecuteSearchAsync(scoped, clause, cancellationToken)
-                             .ConfigureAwait(false))
-                {
-                    if (seen.Add(item.Id))
-                    {
-                        merged.Add(item);
-                    }
-                }
-            }
-
-            return merged
-                .OrderByDescending(item => item.ReceivedAt)
-                .ThenBy(item => item.Subject)
-                .ToList();
-        }
-
-        var parsed = MessageSearch.Parse(query);
         if (parsed.FlaggedOnly)
         {
             scoped = scoped.Where(m => m.IsFlagged);
@@ -280,20 +236,14 @@ public sealed partial class MailtideApp
 
         if (parsed.AttachmentOnly)
         {
-            var attachmentIds = await AttachmentMessageIdsContainingAsync(
-                    null,
-                    cancellationToken)
-                .ConfigureAwait(false);
-            scoped = scoped.Where(m => attachmentIds.Contains(m.Id));
+            scoped = scoped.Where(m => _db.Attachments.Any(a => a.MessageId == m.Id));
         }
 
         if (!string.IsNullOrEmpty(parsed.FilenameContains))
         {
-            var filenameIds = await AttachmentMessageIdsContainingAsync(
-                    parsed.FilenameContains,
-                    cancellationToken)
-                .ConfigureAwait(false);
-            scoped = scoped.Where(m => filenameIds.Contains(m.Id));
+            var needle = parsed.FilenameContains.ToLowerInvariant();
+            scoped = scoped.Where(m => _db.Attachments.Any(a => a.MessageId == m.Id
+                && a.FileName.ToLower().Contains(needle)));
         }
 
         if (!string.IsNullOrEmpty(parsed.FromExclude))
@@ -328,18 +278,14 @@ public sealed partial class MailtideApp
 
         if (parsed.WithoutAttachment)
         {
-            var attachmentIds = await AttachmentMessageIdsContainingAsync(null, cancellationToken)
-                .ConfigureAwait(false);
-            scoped = scoped.Where(m => !attachmentIds.Contains(m.Id));
+            scoped = scoped.Where(m => !_db.Attachments.Any(a => a.MessageId == m.Id));
         }
 
         if (!string.IsNullOrEmpty(parsed.FilenameExclude))
         {
-            var excludedIds = await AttachmentMessageIdsContainingAsync(
-                    parsed.FilenameExclude,
-                    cancellationToken)
-                .ConfigureAwait(false);
-            scoped = scoped.Where(m => !excludedIds.Contains(m.Id));
+            var needle = parsed.FilenameExclude.ToLowerInvariant();
+            scoped = scoped.Where(m => !_db.Attachments.Any(a => a.MessageId == m.Id
+                && a.FileName.ToLower().Contains(needle)));
         }
 
         if (parsed.LargerThan is { } largerThan)
@@ -357,63 +303,39 @@ public sealed partial class MailtideApp
             foreach (var exclude in textExcludes)
             {
                 var needle = exclude.ToLowerInvariant();
-                scoped = scoped.Where(m =>
-                    !m.Subject.ToLower().Contains(needle)
-                    && !m.FromAddress.ToLower().Contains(needle)
-                    && !m.BodyText.ToLower().Contains(needle));
+                if (MessageSearchIndex.CanIndexSubstring(needle))
+                {
+                    var excluded = MessageSearchIndex.SubstringMatches(_db, needle);
+                    scoped = scoped.Where(m => !excluded.Contains(m.Id));
+                }
+                else
+                {
+                    scoped = scoped.Where(m => !m.Subject.ToLower().Contains(needle)
+                        && !m.FromAddress.ToLower().Contains(needle) && !m.BodyText.ToLower().Contains(needle));
+                }
             }
         }
 
         if (!string.IsNullOrEmpty(parsed.Text))
         {
             var needle = parsed.Text.ToLowerInvariant();
-            IReadOnlyList<Guid> ftsIds = [];
-            await _db.Database.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
-            try
+            var prefix = MessageSearchIndex.PrefixMatches(_db, parsed.Text);
+            if (MessageSearchIndex.CanIndexSubstring(needle))
             {
-                ftsIds = await MessageSearchIndex.SearchIdsAsync(_db, parsed.Text, cancellationToken)
-                    .ConfigureAwait(false);
+                var substring = MessageSearchIndex.SubstringMatches(_db, needle);
+                scoped = scoped.Where(m => prefix.Contains(m.Id) || substring.Contains(m.Id)
+                    || _db.Attachments.Any(a => a.MessageId == m.Id && a.FileName.ToLower().Contains(needle)));
             }
-            finally
+            else
             {
-                await _db.Database.CloseConnectionAsync().ConfigureAwait(false);
+                scoped = scoped.Where(m => prefix.Contains(m.Id)
+                    || m.Subject.ToLower().Contains(needle) || m.FromAddress.ToLower().Contains(needle)
+                    || m.BodyText.ToLower().Contains(needle)
+                    || _db.Attachments.Any(a => a.MessageId == m.Id && a.FileName.ToLower().Contains(needle)));
             }
-
-            var filenameIds = await AttachmentMessageIdsContainingAsync(
-                    parsed.Text,
-                    cancellationToken)
-                .ConfigureAwait(false);
-
-            scoped = scoped.Where(m =>
-                ftsIds.Contains(m.Id)
-                || filenameIds.Contains(m.Id)
-                || m.Subject.ToLower().Contains(needle)
-                || m.FromAddress.ToLower().Contains(needle)
-                || m.BodyText.ToLower().Contains(needle));
         }
 
-        var records = await scoped
-            .Select(m => new MessageRecord
-            {
-                Id = m.Id,
-                AccountId = m.AccountId,
-                MailboxId = m.MailboxId,
-                RemoteId = m.RemoteId,
-                Subject = m.Subject,
-                FromAddress = m.FromAddress,
-                ReceivedAt = m.ReceivedAt,
-                IsRead = m.IsRead,
-                IsFlagged = m.IsFlagged,
-                BodyText = m.BodyText,
-                ToAddresses = m.ToAddresses,
-                CcAddresses = m.CcAddresses,
-                BccAddresses = m.BccAddresses,
-                ReplyToAddresses = m.ReplyToAddresses,
-                InternetMessageId = m.InternetMessageId,
-                SizeBytes = m.SizeBytes,
-            })
-            .ToListAsync(cancellationToken)
-            .ConfigureAwait(false);
+        var records = await MessageHeaders(scoped).ToListAsync(cancellationToken).ConfigureAwait(false);
 
         if (parsed.After is { } after)
         {
@@ -452,25 +374,42 @@ public sealed partial class MailtideApp
             }
         }
 
-        var attachments = await AttachmentMessageIdsAsync(records, cancellationToken)
-            .ConfigureAwait(false);
-        return records
-            .OrderByDescending(m => m.ReceivedAt)
-            .ThenBy(m => m.Subject)
-            .Select(record =>
-            {
-                var info = ToMessageInfo(record, attachments);
-                if (string.IsNullOrWhiteSpace(parsed.Text))
-                {
-                    return info;
-                }
+        var snippets = string.IsNullOrWhiteSpace(parsed.Text)
+            ? null : await SearchSnippetsAsync(records, parsed.Text, cancellationToken).ConfigureAwait(false);
+        return OrderMessages(records, snippets);
+    }
 
-                var body = string.IsNullOrWhiteSpace(record.BodyText)
-                    ? HtmlText.Strip(record.BodyHtml)
-                    : record.BodyText;
-                return info with { Preview = MessagePreview.FromBodyText(body, parsed.Text) };
-            })
-            .ToList();
+    private async Task<Dictionary<Guid, string>> SearchSnippetsAsync(
+        List<MessageHeader> matches, string needle, CancellationToken cancellationToken)
+    {
+        var snippets = new Dictionary<Guid, string>(matches.Count);
+        foreach (var ids in matches.Select(m => m.Id).Chunk(400))
+        {
+            var htmlIds = new List<Guid>();
+            var bodies = _db.Messages.Where(m => ids.Contains(m.Id)).Select(m => new { m.Id, m.BodyText });
+            await foreach (var body in bodies.AsAsyncEnumerable().WithCancellation(cancellationToken).ConfigureAwait(false))
+            {
+                if (string.IsNullOrWhiteSpace(body.BodyText))
+                {
+                    htmlIds.Add(body.Id);
+                }
+                else
+                {
+                    snippets[body.Id] = MessagePreview.FromBodyText(body.BodyText, needle);
+                }
+            }
+
+            if (htmlIds.Count > 0)
+            {
+                var html = _db.Messages.Where(m => htmlIds.Contains(m.Id)).Select(m => new { m.Id, m.BodyHtml });
+                await foreach (var body in html.AsAsyncEnumerable().WithCancellation(cancellationToken).ConfigureAwait(false))
+                {
+                    snippets[body.Id] = MessagePreview.FromBodyText(HtmlText.Strip(body.BodyHtml), needle);
+                }
+            }
+        }
+
+        return snippets;
     }
 
     private async Task<IReadOnlyList<string>> SelfMailboxAddressesAsync(CancellationToken cancellationToken)
@@ -494,23 +433,5 @@ public sealed partial class MailtideApp
         }
 
         return addresses;
-    }
-
-    private async Task<IReadOnlyList<Guid>> AttachmentMessageIdsContainingAsync(
-        string? fileNameContains,
-        CancellationToken cancellationToken)
-    {
-        var query = _db.Attachments.AsNoTracking();
-        if (!string.IsNullOrEmpty(fileNameContains))
-        {
-            var needle = fileNameContains.ToLowerInvariant();
-            query = query.Where(attachment => attachment.FileName.ToLower().Contains(needle));
-        }
-
-        return await query
-            .Select(attachment => attachment.MessageId)
-            .Distinct()
-            .ToListAsync(cancellationToken)
-            .ConfigureAwait(false);
     }
 }
