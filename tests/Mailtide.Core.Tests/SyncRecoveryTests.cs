@@ -154,6 +154,60 @@ public sealed class SyncRecoveryTests
     }
 
     [TestMethod]
+    public async Task Failed_index_in_second_page_of_a_new_epoch_keeps_old_blobs_until_the_manifest_completes()
+    {
+        using var f = new CoreAppFixture();
+        Guid account, oldId, oldBlob;
+        string[] Files() => Directory.GetFiles(Path.Combine(f.AppDataDirectory, "accounts"), "*", SearchOption.AllDirectories);
+        await using (var app = await f.OpenAppAsync())
+        {
+            account = await SetupAsync(f, app);
+            f.Imap.SeedMessages("INBOX", Message(29) with { BodyText = "previousversion" });
+            await app.SyncNowAsync(account);
+            oldId = (await app.ListUnifiedInboxAsync()).Single().Id;
+            oldBlob = (await app.ListAttachmentsAsync(account, oldId)).Single().Id;
+            await app.MarkReadLocallyAsync(account, oldId);
+
+            using var db = StoreTestDatabase.Open(Path.Combine(f.AppDataDirectory, "mailtide.db"));
+            using var cmd = db.CreateCommand();
+            cmd.CommandText = """
+                CREATE TRIGGER stop_page BEFORE INSERT ON MessageSearchKeys
+                WHEN (SELECT RemoteId FROM Messages WHERE Id=NEW.MessageId)='450'
+                BEGIN SELECT RAISE(ABORT, 'rollback page two'); END
+                """;
+            cmd.ExecuteNonQuery();
+            f.Imap.SeedMailboxes(new RemoteMailbox("INBOX", "INBOX", MailboxRole.Inbox) { UidValidity = 42 });
+            f.Imap.SeedMessages("INBOX", Enumerable.Range(1, Count).Select(Message).ToArray());
+            await app.SyncNowAsync(account);
+            Assert.AreEqual(AccountSyncState.Error, app.GetAccountStatus(account).State);
+            Assert.HasCount(RemoteSnapshotSync.BatchSize, await app.SearchUnifiedInboxAsync("body-token"));
+            Assert.AreEqual(oldId, (await app.SearchUnifiedInboxAsync("previousversion")).Single().Id);
+            Assert.IsEmpty(await app.GetPendingFlagIdsAsync(account));
+            Assert.IsNull(f.Imap.LastSetSeenRemoteId);
+            CollectionAssert.AreEqual(BitConverter.GetBytes(29), (await app.OpenAttachmentAsync(account, oldBlob))!.Content);
+            Assert.HasCount(1 + Count / 29 - (Count - RemoteSnapshotSync.BatchSize) / 29, Files());
+            Assert.IsEmpty(Directory.GetFiles(f.AppDataDirectory, ".sync-*.journal"));
+            cmd.CommandText = "DROP TRIGGER stop_page";
+            cmd.ExecuteNonQuery();
+        }
+        f.Imap.FetchedRemoteIds.Clear();
+        await using var reopened = await f.OpenAppAsync();
+        var arrivals = new List<Guid>();
+        reopened.InboxMessageArrived += (_, m) => arrivals.Add(m.MessageId);
+        await reopened.SyncNowAsync(account);
+        Assert.AreEqual(AccountStatus.Idle(), reopened.GetAccountStatus(account));
+        Assert.HasCount(Count - RemoteSnapshotSync.BatchSize, f.Imap.FetchedRemoteIds);
+        Assert.HasCount(Count, await reopened.SearchUnifiedInboxAsync("body-token"));
+        Assert.IsEmpty(await reopened.SearchUnifiedInboxAsync("previousversion"));
+        Assert.IsEmpty(arrivals);
+        Assert.HasCount(Count / 29, Files());
+        var reused = (await reopened.ListUnifiedInboxAsync()).Single(m => m.RemoteId == "29");
+        Assert.AreNotEqual(oldId, reused.Id);
+        Assert.IsFalse(reused.IsRead);
+        Assert.IsNull(f.Imap.LastSetSeenRemoteId);
+    }
+
+    [TestMethod]
     public async Task Declared_sizes_split_small_pages_and_a_single_oversized_message_makes_progress()
     {
         using var f = new CoreAppFixture();

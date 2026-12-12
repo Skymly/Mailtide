@@ -1,17 +1,12 @@
 using Mailtide.Core.Imap;
 using Mailtide.Core.Store;
+using Mailtide.Core.Sync;
 using Microsoft.EntityFrameworkCore;
 
 namespace Mailtide.Core;
 
 public sealed partial class MailtideApp
 {
-    private sealed record MessageImapTarget(
-        string MailboxPath,
-        string RemoteId,
-        AccountImapEndpoint Endpoint,
-        string? Secret);
-
     private readonly record struct MessageRelocatePrep(
         bool Unchanged,
         string SourcePath,
@@ -19,7 +14,9 @@ public sealed partial class MailtideApp
         string RemoteId,
         Guid DestinationMailboxId,
         AccountImapEndpoint Endpoint,
-        string? Secret);
+        string? Secret,
+        uint SourceEpoch = 0,
+        uint? DestinationEpoch = null);
 
     private async Task RelocateMessageAsync(
         Guid accountId,
@@ -28,14 +25,22 @@ public sealed partial class MailtideApp
         CancellationToken cancellationToken)
     {
         var workGate = AccountWorkGate(accountId);
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(_shutdown.Token, cancellationToken);
+        cancellationToken = lifetime.Token;
+        FileStream? moving = null;
         await workGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            using var lease = AcquireImapLease(accountId);
             MessageRelocatePrep prep;
+            bool pending;
             await _dbGate.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
+                moving = AcquireMessageLease(messageId);
                 prep = await prepare(cancellationToken).ConfigureAwait(false);
+                pending = await _db.PendingFlags.AnyAsync(p => p.MessageId == messageId, cancellationToken).ConfigureAwait(false);
+                _relocations[messageId] = new(TaskCreationOptions.RunContinuationsAsynchronously);
             }
             finally
             {
@@ -55,25 +60,36 @@ public sealed partial class MailtideApp
                         prep.Secret,
                         async client =>
                         {
+                            if (pending)
+                            {
+                                await DrainFlagsAsync(client, accountId, messageId, manual: true, cancellationToken)
+                                    .ConfigureAwait(false);
+                                var remaining = await GetPendingFlagIdsAsync(accountId, cancellationToken).ConfigureAwait(false);
+                                if (remaining.Contains(messageId))
+                                    throw new InvalidOperationException("Sync pending flags before moving.");
+                            }
                             destinationRemoteId = await client
-                                .MoveAsync(
+                                .MoveCheckedAsync(
                                     prep.SourcePath,
+                                    prep.SourceEpoch,
                                     prep.DestinationPath,
                                     prep.RemoteId,
-                                    cancellationToken)
+                                    cancellationToken,
+                                    prep.DestinationEpoch)
                                 .ConfigureAwait(false);
                         },
                         cancellationToken)
                     .ConfigureAwait(false);
             }
 
-            await _dbGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            // Once the server acknowledged MOVE, finish the local change even on cancellation.
+            await _dbGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
             try
             {
                 var message = await _db.Messages
                     .SingleOrDefaultAsync(
                         m => m.AccountId == accountId && m.Id == messageId,
-                        cancellationToken)
+                        CancellationToken.None)
                     .ConfigureAwait(false);
                 if (message is not null)
                 {
@@ -83,68 +99,43 @@ public sealed partial class MailtideApp
                             message.Id,
                             prep.DestinationMailboxId,
                             destinationRemoteId,
-                            cancellationToken)
+                            CancellationToken.None)
                         .ConfigureAwait(false);
 
-                    await _db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+                    await _db.SaveChangesAsync(CancellationToken.None).ConfigureAwait(false);
                 }
+            }
+            catch (Exception ex) when (!IsLocalMovedRemoteId(prep.RemoteId))
+            {
+                throw new MoveUnconfirmedException(ex);
             }
             finally
             {
+                _db.ChangeTracker.Clear();
                 _dbGate.Release();
             }
         }
         finally
         {
+            moving?.Dispose();
+            if (_relocations.TryRemove(messageId, out var move)) move.TrySetResult();
             workGate.Release();
         }
     }
 
-    public Task MarkReadAsync(
-        Guid accountId,
-        Guid messageId,
-        CancellationToken cancellationToken = default) =>
-        ApplyMessageImapFlagAsync(
-            accountId,
-            messageId,
-            alreadyApplied: message => message.IsRead,
-            applyLocal: message => message.IsRead = true,
-            applyRemote: (client, mailboxPath, remoteId, ct) =>
-                client.SetSeenAsync(mailboxPath, remoteId, ct),
-            cancellationToken);
-
-    public Task MarkUnreadAsync(
-        Guid accountId,
-        Guid messageId,
-        CancellationToken cancellationToken = default) =>
-        ApplyMessageImapFlagAsync(
-            accountId,
-            messageId,
-            alreadyApplied: message => !message.IsRead,
-            applyLocal: message => message.IsRead = false,
-            applyRemote: (client, mailboxPath, remoteId, ct) =>
-                client.SetUnseenAsync(mailboxPath, remoteId, ct),
-            cancellationToken);
-
-    public Task MarkFlaggedAsync(
-        Guid accountId,
-        Guid messageId,
-        bool flagged,
-        CancellationToken cancellationToken = default) =>
-        ApplyMessageImapFlagAsync(
-            accountId,
-            messageId,
-            alreadyApplied: message => message.IsFlagged == flagged,
-            applyLocal: message => message.IsFlagged = flagged,
-            applyRemote: (client, mailboxPath, remoteId, ct) =>
-                client.SetFlaggedAsync(mailboxPath, remoteId, flagged, ct),
-            cancellationToken);
-
-    public async Task MoveMessageAsync(
+    public Task MoveMessageAsync(
         Guid accountId,
         Guid messageId,
         Guid destinationMailboxId,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default) =>
+        MoveMessageCoreAsync(accountId, null, messageId, destinationMailboxId, cancellationToken);
+
+    public Task ArchiveMessageFromMailboxAsync(Guid accountId, Guid mailboxId, Guid messageId,
+        Guid destinationMailboxId, CancellationToken cancellationToken = default) =>
+        MoveMessageCoreAsync(accountId, mailboxId, messageId, destinationMailboxId, cancellationToken);
+
+    private async Task MoveMessageCoreAsync(Guid accountId, Guid? expectedMailboxId, Guid messageId,
+        Guid destinationMailboxId, CancellationToken cancellationToken)
     {
         await RelocateMessageAsync(
                 accountId,
@@ -157,6 +148,12 @@ public sealed partial class MailtideApp
                         .ConfigureAwait(false);
                     var destination = await RequireMailboxAsync(accountId, destinationMailboxId, ct)
                         .ConfigureAwait(false);
+                    if (expectedMailboxId is { } expected && (source.Id != expected
+                        || IsLocalMovedRemoteId(message.RemoteId) || destination.Role != MailboxRole.Archive
+                        || await _db.PendingFlags.AnyAsync(p => p.MessageId == messageId, ct).ConfigureAwait(false)))
+                    {
+                        throw new InvalidOperationException("Message moved or flags still pending. Sync first.");
+                    }
                     if (source.Id == destination.Id)
                     {
                         return new MessageRelocatePrep(true, "", "", "", default, default, null);
@@ -171,7 +168,9 @@ public sealed partial class MailtideApp
                         message.RemoteId,
                         destination.Id,
                         endpoint,
-                        secret);
+                        secret,
+                        source.UidValidity,
+                        expectedMailboxId.HasValue || destination.UidValidity != 0 ? destination.UidValidity : null);
                 },
                 cancellationToken)
             .ConfigureAwait(false);
@@ -184,154 +183,105 @@ public sealed partial class MailtideApp
         CancellationToken cancellationToken = default)
     {
         var workGate = AccountWorkGate(accountId);
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(_shutdown.Token, cancellationToken);
+        cancellationToken = lifetime.Token;
         await workGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            string sourcePath;
-            string destinationPath;
+            using var lease = AcquireImapLease(accountId);
+            MailboxRecord source, destination;
             string remoteId;
-            Guid destinationId;
+            List<AttachmentRecord> originals;
             AccountImapEndpoint endpoint;
             string? secret;
 
             await _dbGate.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
-                var message = await RequireStoredMessageAsync(accountId, messageId, cancellationToken)
-                    .ConfigureAwait(false);
-                var source = await RequireMailboxAsync(accountId, message.MailboxId, cancellationToken)
-                    .ConfigureAwait(false);
-                var destination = await RequireMailboxAsync(accountId, destinationMailboxId, cancellationToken)
-                    .ConfigureAwait(false);
-                if (source.Id == destination.Id)
-                {
-                    return message.Id;
-                }
+                var message = await _db.Messages.AsNoTracking()
+                    .Where(m => m.AccountId == accountId && m.Id == messageId)
+                    .Select(m => new { m.MailboxId, m.RemoteId }).SingleAsync(cancellationToken).ConfigureAwait(false);
+                source = await RequireMailboxAsync(accountId, message.MailboxId, cancellationToken).ConfigureAwait(false);
+                destination = await RequireMailboxAsync(accountId, destinationMailboxId, cancellationToken).ConfigureAwait(false);
+                if (source.Id == destination.Id) return messageId;
+                if (IsLocalMovedRemoteId(message.RemoteId))
+                    throw new InvalidOperationException("Sync the moved Message before copying it.");
 
                 var account = await RequireAccountAsync(accountId, cancellationToken).ConfigureAwait(false);
-                (endpoint, secret) = await BindImapEndpointAsync(account, cancellationToken)
-                    .ConfigureAwait(false);
-                sourcePath = source.Path;
-                destinationPath = destination.Path;
+                (endpoint, secret) = await BindImapEndpointAsync(account, cancellationToken).ConfigureAwait(false);
                 remoteId = message.RemoteId;
-                destinationId = destination.Id;
+                originals = await _db.Attachments.AsNoTracking()
+                    .Where(a => a.AccountId == accountId && a.MessageId == messageId)
+                    .ToListAsync(cancellationToken).ConfigureAwait(false);
             }
             finally
             {
                 _dbGate.Release();
             }
 
-            string? copiedRemoteId = null;
-            await UsingAuthenticatedImapAsync(
-                    endpoint,
-                    secret,
-                    async client =>
-                    {
-                        copiedRemoteId = await client
-                            .CopyAsync(sourcePath, destinationPath, remoteId, cancellationToken)
-                            .ConfigureAwait(false);
-                    },
-                    cancellationToken)
-                .ConfigureAwait(false);
-            if (string.IsNullOrWhiteSpace(copiedRemoteId))
+            // Prepare outside the SQLite gate. A missing cached part must not turn
+            // into a successful COPY with silently missing local attachment metadata.
+            var copyId = Guid.NewGuid();
+            using var journal = new SyncBlobJournal(_appDataDirectory, accountId);
+            var parts = new List<AttachmentRecord>(originals.Count);
+            foreach (var original in originals)
             {
-                throw new ImapProtocolException("IMAP COPY did not return a destination UID.");
+                var id = journal.Allocate();
+                parts.Add(new AttachmentRecord
+                {
+                    Id = id,
+                    BlobRelativePath = BlobRelativePath(accountId, id),
+                    AccountId = accountId,
+                    MessageId = copyId,
+                    FileName = original.FileName,
+                    ContentType = original.ContentType,
+                    ContentId = original.ContentId,
+                    ContentOmitted = original.ContentOmitted,
+                });
             }
-
-            await _dbGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            string? copiedRemoteId = null;
             try
             {
-                var message = await _db.Messages
-                    .SingleOrDefaultAsync(
-                        item => item.AccountId == accountId && item.Id == messageId,
-                        cancellationToken)
-                    .ConfigureAwait(false);
-                if (message is null)
+                journal.Flush();
+                foreach (var (original, copy) in originals.Zip(parts))
                 {
-                    return messageId;
+                    if (copy.ContentOmitted) continue;
+                    await using var input = File.OpenRead(StoredBlobPath(accountId, original.BlobRelativePath));
+                    await using var output = new FileStream(StoredBlobPath(accountId, copy.BlobRelativePath),
+                        FileMode.CreateNew, FileAccess.Write, FileShare.None, bufferSize: 81920, useAsync: true);
+                    await input.CopyToAsync(output, cancellationToken).ConfigureAwait(false);
                 }
 
-                var copyId = Guid.NewGuid();
-                var copy = new MessageRecord
+                await UsingAuthenticatedImapAsync(endpoint, secret, async client =>
                 {
-                    Id = copyId,
-                    AccountId = message.AccountId,
-                    MailboxId = destinationId,
-                    RemoteId = copiedRemoteId,
-                    Subject = message.Subject,
-                    FromAddress = message.FromAddress,
-                    ReceivedAt = message.ReceivedAt,
-                    IsRead = message.IsRead,
-                    IsFlagged = message.IsFlagged,
-                    BodyText = message.BodyText,
-                    BodyHtml = message.BodyHtml,
-                    PreviewText = message.PreviewText,
-                    ToAddresses = message.ToAddresses,
-                    CcAddresses = message.CcAddresses,
-                    BccAddresses = message.BccAddresses,
-                    ReplyToAddresses = message.ReplyToAddresses,
-                    InternetMessageId = message.InternetMessageId,
-                    ReferencesJson = message.ReferencesJson,
-                    SizeBytes = message.SizeBytes,
-                };
-                _db.Messages.Add(copy);
-
-                var attachments = await _db.Attachments
-                    .AsNoTracking()
-                    .Where(item => item.AccountId == accountId && item.MessageId == messageId)
-                    .ToListAsync(cancellationToken)
-                    .ConfigureAwait(false);
-                foreach (var attachment in attachments)
-                {
-                    var sourceBlob = Path.Combine(_appDataDirectory, attachment.BlobRelativePath);
-                    var attachmentId = Guid.NewGuid();
-                    var blobRelativePath = BlobRelativePath(accountId, attachmentId);
-                    if (!File.Exists(sourceBlob))
-                    {
-                        if (!attachment.ContentOmitted)
-                        {
-                            continue;
-                        }
-
-                        _db.Attachments.Add(
-                            new AttachmentRecord
-                            {
-                                Id = attachmentId,
-                                AccountId = accountId,
-                                MessageId = copyId,
-                                FileName = attachment.FileName,
-                                ContentType = attachment.ContentType,
-                                BlobRelativePath = blobRelativePath,
-                                ContentId = attachment.ContentId,
-                                ContentOmitted = true,
-                            });
-                        continue;
-                    }
-
-                    var blobPath = Path.Combine(_appDataDirectory, blobRelativePath);
-                    Directory.CreateDirectory(Path.GetDirectoryName(blobPath)!);
-                    File.Copy(sourceBlob, blobPath, overwrite: true);
-                    _db.Attachments.Add(
-                        new AttachmentRecord
-                        {
-                            Id = attachmentId,
-                            AccountId = accountId,
-                            MessageId = copyId,
-                            FileName = attachment.FileName,
-                            ContentType = attachment.ContentType,
-                            BlobRelativePath = blobRelativePath,
-                            ContentId = attachment.ContentId,
-                            ContentOmitted = attachment.ContentOmitted,
-                        });
-                }
-
-                await SaveIndexedMessageAsync(copy, cancellationToken).ConfigureAwait(false);
-                return copyId;
+                    copiedRemoteId = await client.CopyCheckedAsync(source.Path, source.UidValidity,
+                        destination.Path, destination.UidValidity, remoteId, cancellationToken).ConfigureAwait(false);
+                }, cancellationToken).ConfigureAwait(false);
+                if (string.IsNullOrWhiteSpace(copiedRemoteId))
+                    throw new ImapProtocolException("IMAP COPY did not return a destination UID.");
             }
-            finally
+            catch
             {
-                _dbGate.Release();
+                journal.Finish(false);
+                throw;
             }
+
+            await _snapshotSync.CommitAsync(accountId, journal, async _ =>
+            {
+                await RequireCurrentMailboxAsync(source, CancellationToken.None).ConfigureAwait(false);
+                await RequireCurrentMailboxAsync(destination, CancellationToken.None).ConfigureAwait(false);
+                var message = await _db.Messages.AsNoTracking()
+                    .SingleAsync(m => m.AccountId == accountId && m.Id == messageId
+                        && m.MailboxId == source.Id && m.RemoteId == remoteId)
+                    .ConfigureAwait(false);
+                message.Id = copyId;
+                message.MailboxId = destination.Id;
+                message.RemoteId = copiedRemoteId;
+                _db.Messages.Add(message);
+                _db.Attachments.AddRange(parts);
+                await SaveIndexedMessageAsync(message, CancellationToken.None).ConfigureAwait(false);
+            }, CancellationToken.None).ConfigureAwait(false);
+            return copyId;
         }
         finally
         {
@@ -451,7 +401,9 @@ public sealed partial class MailtideApp
                     message.RemoteId,
                     destination.Id,
                     endpoint,
-                    secret);
+                    secret,
+                    source.UidValidity,
+                    destination.UidValidity != 0 ? destination.UidValidity : null);
             },
             cancellationToken);
 
@@ -497,7 +449,9 @@ public sealed partial class MailtideApp
                     message.RemoteId,
                     inbox.Id,
                     endpoint,
-                    secret);
+                    secret,
+                    roleMailbox.UidValidity,
+                    inbox.UidValidity != 0 ? inbox.UidValidity : null);
             },
             cancellationToken);
 
@@ -526,26 +480,22 @@ public sealed partial class MailtideApp
         CancellationToken cancellationToken)
     {
         var workGate = AccountWorkGate(accountId);
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(_shutdown.Token, cancellationToken);
+        cancellationToken = lifetime.Token;
         await workGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            string mailboxPath;
+            using var lease = AcquireImapLease(accountId);
+            MailboxRecord mailbox;
             AccountImapEndpoint endpoint;
             string? secret;
-            Guid mailboxId;
 
             await _dbGate.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
-                var mailbox = await RequireRoleMailboxAsync(
-                        accountId,
-                        role,
-                        missingMailboxMessage,
-                        cancellationToken)
+                mailbox = await RequireRoleMailboxAsync(accountId, role, missingMailboxMessage, cancellationToken)
                     .ConfigureAwait(false);
                 var account = await RequireAccountAsync(accountId, cancellationToken).ConfigureAwait(false);
-                mailboxPath = mailbox.Path;
-                mailboxId = mailbox.Id;
                 (endpoint, secret) = await BindImapEndpointAsync(account, cancellationToken).ConfigureAwait(false);
             }
             finally
@@ -553,27 +503,22 @@ public sealed partial class MailtideApp
                 _dbGate.Release();
             }
 
-            await UsingAuthenticatedImapAsync(
-                    endpoint,
-                    secret,
-                    client => client.ExpungeAllAsync(mailboxPath, cancellationToken),
-                    cancellationToken)
-                .ConfigureAwait(false);
+            await UsingAuthenticatedImapAsync(endpoint, secret, async client =>
+            {
+                var current = await client.RequireMailboxIdentityAsync(mailbox.Path, mailbox.UidValidity, cancellationToken)
+                    .ConfigureAwait(false);
+                if (current.Role != role)
+                    throw new ImapProtocolException("Mailbox role changed. Sync before retrying.");
+                await client.ExpungeAllCheckedAsync(mailbox.Path, mailbox.UidValidity, cancellationToken)
+                    .ConfigureAwait(false);
+            }, cancellationToken).ConfigureAwait(false);
 
-            await _dbGate.WaitAsync(cancellationToken).ConfigureAwait(false);
-            try
+            await _snapshotSync.CommitAsync(accountId, new(_appDataDirectory, accountId), async journal =>
             {
-                var messages = await _db.Messages
-                    .Where(m => m.AccountId == accountId && m.MailboxId == mailboxId)
-                    .ToListAsync(cancellationToken)
-                    .ConfigureAwait(false);
-                await RemoveStoredMessagesAsync(accountId, messages, cancellationToken)
-                    .ConfigureAwait(false);
-            }
-            finally
-            {
-                _dbGate.Release();
-            }
+                await RequireCurrentMailboxAsync(mailbox, CancellationToken.None).ConfigureAwait(false);
+                var messages = _db.Messages.Where(m => m.AccountId == accountId && m.MailboxId == mailbox.Id);
+                await _snapshotSync.DeleteAsync(accountId, messages, journal, CancellationToken.None).ConfigureAwait(false);
+            }, CancellationToken.None).ConfigureAwait(false);
         }
         finally
         {
@@ -587,10 +532,13 @@ public sealed partial class MailtideApp
         CancellationToken cancellationToken = default)
     {
         var workGate = AccountWorkGate(accountId);
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(_shutdown.Token, cancellationToken);
+        cancellationToken = lifetime.Token;
         await workGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            string mailboxPath;
+            using var lease = AcquireImapLease(accountId);
+            MailboxRecord source;
             string remoteId;
             AccountImapEndpoint endpoint;
             string? secret;
@@ -598,153 +546,37 @@ public sealed partial class MailtideApp
             await _dbGate.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
-                var message = await RequireStoredMessageAsync(accountId, messageId, cancellationToken)
-                    .ConfigureAwait(false);
-                var source = await RequireMailboxAsync(accountId, message.MailboxId, cancellationToken)
-                    .ConfigureAwait(false);
+                var message = await _db.Messages.AsNoTracking()
+                    .Where(m => m.AccountId == accountId && m.Id == messageId)
+                    .Select(m => new { m.MailboxId, m.RemoteId }).SingleAsync(cancellationToken).ConfigureAwait(false);
+                source = await RequireMailboxAsync(accountId, message.MailboxId, cancellationToken).ConfigureAwait(false);
                 var account = await RequireAccountAsync(accountId, cancellationToken).ConfigureAwait(false);
-                mailboxPath = source.Path;
                 remoteId = message.RemoteId;
-                (endpoint, secret) = await BindImapEndpointAsync(account, cancellationToken)
-                    .ConfigureAwait(false);
+                if (IsLocalMovedRemoteId(remoteId))
+                    throw new InvalidOperationException("Sync the moved Message before deleting it.");
+                (endpoint, secret) = await BindImapEndpointAsync(account, cancellationToken).ConfigureAwait(false);
             }
             finally
             {
                 _dbGate.Release();
             }
 
-            if (!IsLocalMovedRemoteId(remoteId))
-            {
-                await UsingAuthenticatedImapAsync(
-                        endpoint,
-                        secret,
-                        client => client.ExpungeAsync(mailboxPath, remoteId, cancellationToken),
-                        cancellationToken)
-                    .ConfigureAwait(false);
-            }
+            await UsingAuthenticatedImapAsync(endpoint, secret,
+                    client => client.ExpungeCheckedAsync(source.Path, source.UidValidity, remoteId, cancellationToken),
+                    cancellationToken)
+                .ConfigureAwait(false);
 
-            await _dbGate.WaitAsync(cancellationToken).ConfigureAwait(false);
-            try
+            await _snapshotSync.CommitAsync(accountId, new(_appDataDirectory, accountId), async journal =>
             {
-                var message = await _db.Messages
-                    .SingleOrDefaultAsync(
-                        m => m.AccountId == accountId && m.Id == messageId,
-                        cancellationToken)
-                    .ConfigureAwait(false);
-                if (message is not null)
-                {
-                    await RemoveStoredMessagesAsync(accountId, [message], cancellationToken)
-                        .ConfigureAwait(false);
-                }
-            }
-            finally
-            {
-                _dbGate.Release();
-            }
+                await RequireCurrentMailboxAsync(source, CancellationToken.None).ConfigureAwait(false);
+                var messages = _db.Messages.Where(m => m.AccountId == accountId && m.Id == messageId
+                    && m.MailboxId == source.Id && m.RemoteId == remoteId);
+                await _snapshotSync.DeleteAsync(accountId, messages, journal, CancellationToken.None).ConfigureAwait(false);
+            }, CancellationToken.None).ConfigureAwait(false);
         }
         finally
         {
             workGate.Release();
-        }
-    }
-
-    private async Task RemoveStoredMessagesAsync(
-        Guid accountId,
-        IReadOnlyList<MessageRecord> messages,
-        CancellationToken cancellationToken)
-    {
-        if (messages.Count == 0)
-        {
-            return;
-        }
-
-        var messageIds = messages.Select(m => m.Id).ToList();
-        var attachments = await _db.Attachments
-            .Where(a => a.AccountId == accountId && messageIds.Contains(a.MessageId))
-            .ToListAsync(cancellationToken)
-            .ConfigureAwait(false);
-        foreach (var attachment in attachments)
-        {
-            var blobPath = Path.Combine(_appDataDirectory, attachment.BlobRelativePath);
-            if (File.Exists(blobPath))
-            {
-                File.Delete(blobPath);
-            }
-        }
-
-        _db.Attachments.RemoveRange(attachments);
-        _db.Messages.RemoveRange(messages);
-        await _db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
-    }
-
-    private async Task ApplyMessageImapFlagAsync(
-        Guid accountId,
-        Guid messageId,
-        Func<MessageRecord, bool> alreadyApplied,
-        Action<MessageRecord> applyLocal,
-        Func<IImapClient, string, string, CancellationToken, Task> applyRemote,
-        CancellationToken cancellationToken)
-    {
-        MessageImapTarget? target = null;
-
-        await _dbGate.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
-        {
-            var message = await RequireStoredMessageAsync(accountId, messageId, cancellationToken)
-                .ConfigureAwait(false);
-            if (alreadyApplied(message))
-            {
-                return;
-            }
-
-            var mailbox = await RequireMailboxAsync(accountId, message.MailboxId, cancellationToken)
-                .ConfigureAwait(false);
-            var account = await RequireAccountAsync(accountId, cancellationToken).ConfigureAwait(false);
-            applyLocal(message);
-            await _db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
-
-            if (IsLocalMovedRemoteId(message.RemoteId))
-            {
-                return;
-            }
-
-            var (endpoint, secret) = await BindImapEndpointAsync(account, cancellationToken)
-                .ConfigureAwait(false);
-            target = new MessageImapTarget(mailbox.Path, message.RemoteId, endpoint, secret);
-        }
-        finally
-        {
-            _dbGate.Release();
-        }
-
-        var protocolSecret = await ResolveImapSecretAsync(
-                target.Endpoint,
-                target.Secret,
-                reportStatus: true,
-                accountId,
-                cancellationToken)
-            .ConfigureAwait(false);
-        if (protocolSecret is null)
-        {
-            return;
-        }
-
-        try
-        {
-            await UsingImapClientAsync(
-                    target.Endpoint,
-                    protocolSecret,
-                    client => applyRemote(client, target.MailboxPath, target.RemoteId, cancellationToken),
-                    cancellationToken)
-                .ConfigureAwait(false);
-        }
-        catch (OperationCanceledException)
-        {
-            throw;
-        }
-        catch (Exception ex)
-        {
-            SetStatus(accountId, MapSyncError(ex));
         }
     }
 

@@ -35,6 +35,27 @@ public sealed class ForegroundSyncTests
     }
 
     [TestMethod]
+    public async Task Unrequested_cancellation_during_STORE_is_a_temporary_failure()
+    {
+        using var f = new CoreAppFixture();
+        f.Imap.SeedMailboxes(new RemoteMailbox("INBOX", "INBOX", MailboxRole.Inbox) { UidValidity = 44 });
+        f.Imap.SeedMessages("INBOX", new RemoteMessage("1", "subject", "sender@example.org",
+            DateTimeOffset.UnixEpoch, false, "body"));
+        await using var app = await f.OpenAppAsync();
+        var account = await app.AddManualAccountAsync(ValidDraft());
+        await app.SyncNowAsync(account.Id);
+        var message = (await app.ListUnifiedInboxAsync()).Single();
+        f.Imap.StoreError = new TaskCanceledException("Injected STORE timeout.");
+        await app.MarkReadAsync(account.Id, message.Id);
+        Assert.AreEqual(AccountSyncState.Error, app.GetAccountStatus(account.Id).State);
+        Assert.AreEqual(new FlagSyncSummary(1, 0), await app.GetFlagSyncSummaryAsync(account.Id));
+        f.Imap.StoreError = null;
+        await app.SyncNowAsync(account.Id);
+        Assert.IsEmpty(await app.GetPendingFlagIdsAsync(account.Id));
+        Assert.IsTrue((await app.ListUnifiedInboxAsync()).Single().IsRead);
+    }
+
+    [TestMethod]
     public async Task Submission_timeout_requires_review_but_does_not_cancel_the_next_item()
     {
         using var f = new CoreAppFixture();

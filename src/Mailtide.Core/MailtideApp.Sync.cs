@@ -43,7 +43,11 @@ public sealed partial class MailtideApp
                 await UsingImapClientAsync(
                         prepared.Value.Endpoint,
                         prepared.Value.ProtocolSecret,
-                        client => ApplyRemoteSnapshotAsync(accountId, client, cancellationToken),
+                        async client =>
+                        {
+                            await ApplyRemoteSnapshotAsync(accountId, client, cancellationToken).ConfigureAwait(false);
+                            await DrainFlagsAsync(client, accountId, null, manual, cancellationToken).ConfigureAwait(false);
+                        },
                         cancellationToken)
                     .ConfigureAwait(false);
             }

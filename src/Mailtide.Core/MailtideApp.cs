@@ -369,6 +369,7 @@ public sealed partial class MailtideApp : IAsyncDisposable
             await _db.Accounts.Where(a => a.Id == accountId)
                 .ExecuteDeleteAsync(cancellationToken).ConfigureAwait(false);
             await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+            _retryFlagsAfter.TryRemove(accountId, out _);
 
             lock (_statusGate)
             {
@@ -607,7 +608,9 @@ public sealed partial class MailtideApp : IAsyncDisposable
             {
                 await previous.ConfigureAwait(false);
                 cancellationToken.ThrowIfCancellationRequested();
-                await RunForegroundAccountsAsync(period, cancellationToken).ConfigureAwait(false);
+                await Task.WhenAll(
+                    RunFlagWorkerAsync(cancellationToken),
+                    RunForegroundAccountsAsync(period, cancellationToken)).ConfigureAwait(false);
             }, CancellationToken.None);
         }
     }

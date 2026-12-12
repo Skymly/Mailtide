@@ -7,6 +7,33 @@ namespace Mailtide.Core.Tests;
 public sealed class MoveMessageTests
 {
     [TestMethod]
+    public async Task Archive_revalidates_mailbox_and_UIDVALIDITY_before_sending_MOVE()
+    {
+        using var fixture = new CoreAppFixture();
+        var inbox = new RemoteMailbox("INBOX", "INBOX", MailboxRole.Inbox) { UidValidity = 17 };
+        var archive = new RemoteMailbox("Archive", "Archive", MailboxRole.Archive);
+        fixture.Imap.SeedMailboxes(inbox, archive);
+        fixture.Imap.SeedMessages("INBOX", Message("1", "Keep"));
+        await using var app = await fixture.OpenAppAsync();
+        var account = await app.AddManualAccountAsync(ValidDraft());
+        await app.SyncNowAsync(account.Id);
+        var original = (await app.ListUnifiedInboxAsync()).Single();
+        var dest = (await app.ListMailboxesAsync(account.Id)).Single(m => m.Role == MailboxRole.Archive);
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            app.ArchiveMessageFromMailboxAsync(account.Id, Guid.NewGuid(), original.Id, dest.Id));
+        fixture.Imap.SeedMailboxes(inbox with { UidValidity = 18 }, archive);
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            app.ArchiveMessageFromMailboxAsync(account.Id, original.MailboxId, original.Id, dest.Id));
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            app.MoveMessageAsync(account.Id, original.Id, dest.Id));
+        fixture.Imap.SeedMailboxes(inbox, archive with { UidValidity = 2 });
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            app.ArchiveMessageFromMailboxAsync(account.Id, original.MailboxId, original.Id, dest.Id));
+        Assert.IsNull(fixture.Imap.LastMoveRemoteId);
+        Assert.AreEqual(original.Id, (await app.ListUnifiedInboxAsync()).Single().Id);
+    }
+
+    [TestMethod]
     public async Task MoveMessage_refiles_to_destination_Mailbox_and_keeps_Id()
     {
         using var fixture = new CoreAppFixture();
