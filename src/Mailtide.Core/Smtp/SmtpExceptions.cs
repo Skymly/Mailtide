@@ -22,7 +22,7 @@ public sealed class SmtpAuthenticationException : Exception
 }
 
 /// <summary>
-/// Protocol-level failure while talking to the mail server. Core maps this without leaking wire details.
+/// Connection failure or definite non-acceptance. Never use this for a lost acknowledgement.
 /// </summary>
 public sealed class SmtpProtocolException : Exception
 {
@@ -41,3 +41,7 @@ public sealed class SmtpProtocolException : Exception
     {
     }
 }
+
+/// <summary>The server may already have accepted DATA. Automatic retry is unsafe.</summary>
+public sealed class SmtpSubmissionUnconfirmedException(Exception innerException)
+    : Exception("SMTP submission could not be confirmed.", innerException);

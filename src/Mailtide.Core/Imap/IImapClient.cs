@@ -21,8 +21,26 @@ public interface IImapClient : IAsyncDisposable
         string password,
         CancellationToken cancellationToken = default);
 
+    /// <summary>Use the bearer token only with an explicitly supported OAuth mechanism.</summary>
+    Task ConnectWithOAuthAsync(string host, int port, string username, string accessToken,
+        CancellationToken cancellationToken = default) =>
+        throw new NotSupportedException("This client does not support OAuth.");
+
     Task<IReadOnlyList<RemoteMailbox>> ListMailboxesAsync(
         CancellationToken cancellationToken = default);
+
+    // A path can be reused after a folder is deleted. A null expectation is
+    // reserved for learning the identity immediately after CREATE.
+    async Task<RemoteMailbox> RequireMailboxIdentityAsync(
+        string path, uint? expected, CancellationToken cancellationToken)
+    {
+        var boxes = await ListMailboxesAsync(cancellationToken).ConfigureAwait(false);
+        var current = boxes.SingleOrDefault(b => b.Path == path);
+        if (current is null || current.UidValidity == 0
+            || (expected.HasValue && current.UidValidity != expected))
+            throw new ImapProtocolException("Mailbox identity changed. Sync before retrying.");
+        return current;
+    }
 
     Task<IReadOnlyList<RemoteMessage>> FetchMessagesAsync(
         string mailboxPath,
@@ -36,6 +54,37 @@ public interface IImapClient : IAsyncDisposable
         string mailboxPath,
         IReadOnlyList<string> remoteIds,
         CancellationToken cancellationToken = default);
+
+    // Production validates SELECT on the same session immediately before STORE.
+    async Task StoreFlagAsync(string path, uint epoch, string remoteId, bool star, bool value,
+        CancellationToken cancellationToken)
+    {
+        var boxes = await ListMailboxesAsync(cancellationToken).ConfigureAwait(false);
+        if (epoch == 0 || boxes.SingleOrDefault(b => b.Path == path)?.UidValidity != epoch)
+            throw new InvalidOperationException("Mailbox identity changed. Sync before retrying.");
+
+        await (star ? SetFlaggedAsync(path, remoteId, value, cancellationToken)
+            : value ? SetSeenAsync(path, remoteId, cancellationToken)
+            : SetUnseenAsync(path, remoteId, cancellationToken)).ConfigureAwait(false);
+    }
+
+    // A normal end of the stream certifies a complete manifest. An interrupted
+    // or incomplete listing must throw, even after some pages were delivered.
+    async IAsyncEnumerable<IReadOnlyList<RemoteMessageSummary>> ReadSummaryBatchesAsync(
+        RemoteMailbox mailbox, int limit,
+        [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken)
+    {
+        var all = await FetchMessageSummariesAsync(mailbox.Path, cancellationToken).ConfigureAwait(false);
+        foreach (var batch in all.Reverse().Chunk(limit))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            yield return batch;
+        }
+    }
+
+    Task<IReadOnlyList<RemoteMessage>> FetchBodiesAsync(RemoteMailbox mailbox,
+        IReadOnlyList<RemoteMessageSummary> summaries, CancellationToken cancellationToken) =>
+        FetchMessagesAsync(mailbox.Path, summaries.Select(m => m.RemoteId).ToArray(), cancellationToken);
 
     Task SetSeenAsync(
         string mailboxPath,
@@ -66,11 +115,35 @@ public interface IImapClient : IAsyncDisposable
         string remoteId,
         CancellationToken cancellationToken = default);
 
+    // Production checks UIDVALIDITY on the selected folder immediately before MOVE.
+    async Task<string?> MoveCheckedAsync(string sourceMailboxPath, uint sourceEpoch,
+        string destinationMailboxPath, string remoteId, CancellationToken cancellationToken = default,
+        uint? destinationEpoch = null)
+    {
+        var boxes = await ListMailboxesAsync(cancellationToken).ConfigureAwait(false);
+        var target = boxes.SingleOrDefault(b => b.Path == destinationMailboxPath);
+        if (sourceEpoch == 0 || boxes.SingleOrDefault(b => b.Path == sourceMailboxPath)?.UidValidity != sourceEpoch
+            || target is null || destinationEpoch == 0 || (destinationEpoch.HasValue && target.UidValidity != destinationEpoch))
+        {
+            throw new InvalidOperationException("Mailbox identity changed. Sync before retrying.");
+        }
+        return await MoveAsync(sourceMailboxPath, destinationMailboxPath, remoteId, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
     Task<string> CopyAsync(
         string sourceMailboxPath,
         string destinationMailboxPath,
         string remoteId,
         CancellationToken cancellationToken = default);
+
+    async Task<string> CopyCheckedAsync(string sourcePath, uint sourceEpoch,
+        string destinationPath, uint destinationEpoch, string remoteId, CancellationToken ct)
+    {
+        await RequireMailboxIdentityAsync(sourcePath, sourceEpoch, ct).ConfigureAwait(false);
+        await RequireMailboxIdentityAsync(destinationPath, destinationEpoch, ct).ConfigureAwait(false);
+        return await CopyAsync(sourcePath, destinationPath, remoteId, ct).ConfigureAwait(false);
+    }
 
     Task<string> CreateMailboxAsync(
         string name,
@@ -93,6 +166,18 @@ public interface IImapClient : IAsyncDisposable
         string mailboxPath,
         string remoteId,
         CancellationToken cancellationToken = default);
+
+    async Task ExpungeAllCheckedAsync(string path, uint epoch, CancellationToken ct)
+    {
+        await RequireMailboxIdentityAsync(path, epoch, ct).ConfigureAwait(false);
+        await ExpungeAllAsync(path, ct).ConfigureAwait(false);
+    }
+
+    async Task ExpungeCheckedAsync(string path, uint epoch, string remoteId, CancellationToken ct)
+    {
+        await RequireMailboxIdentityAsync(path, epoch, ct).ConfigureAwait(false);
+        await ExpungeAsync(path, remoteId, ct).ConfigureAwait(false);
+    }
 }
 
 public sealed record RemoteMessageSummary(

@@ -21,6 +21,16 @@ public interface ISmtpClient : IAsyncDisposable
         string password,
         CancellationToken cancellationToken = default);
 
+    /// <summary>Use the bearer token only with an explicitly supported OAuth mechanism.</summary>
+    Task ConnectWithOAuthAsync(string host, int port, string username, string accessToken,
+        CancellationToken cancellationToken = default) =>
+        throw new NotSupportedException("This client does not support OAuth.");
+
+    /// <summary>
+    /// Return only after positive acceptance. Throw <see cref="SmtpProtocolException"/>
+    /// or <see cref="SmtpAuthenticationException"/> only for definite non-acceptance.
+    /// Any other exception (including cancellation) requires manual reconciliation.
+    /// </summary>
     Task SubmitAsync(OutboundMessage message, CancellationToken cancellationToken = default);
 }
 

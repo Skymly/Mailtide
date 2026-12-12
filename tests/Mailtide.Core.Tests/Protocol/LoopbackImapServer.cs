@@ -8,7 +8,7 @@ namespace Mailtide.Core.Tests.Protocol;
 /// Minimal IMAP4rev1 loopback for protocol-port contract tests.
 /// Speaks enough of the wire protocol for MailKitLite connect/list/fetch.
 /// </summary>
-internal sealed class LoopbackImapServer : IAsyncDisposable
+internal sealed partial class LoopbackImapServer : IAsyncDisposable
 {
     private readonly TcpListener _listener;
     private readonly CancellationTokenSource _cts = new();
@@ -18,7 +18,6 @@ internal sealed class LoopbackImapServer : IAsyncDisposable
     private readonly string _password;
     private readonly bool _rejectAuth;
     private readonly bool _dropOnIdle;
-    private readonly HashSet<(string Path, uint Uid)> _seen = new();
 
     public string? LastCreateArgument { get; private set; }
 
@@ -41,6 +40,12 @@ internal sealed class LoopbackImapServer : IAsyncDisposable
     }
 
     public int Port { get; }
+
+    public LoopbackAuthentication Authentication { get; } = new();
+
+    public TaskCompletionSource LogoutReceived { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    public TaskCompletionSource? ReleaseLogout { get; set; }
 
     public static LoopbackImapServer Start(
         IEnumerable<SeededMailbox> mailboxes,
@@ -98,7 +103,8 @@ internal sealed class LoopbackImapServer : IAsyncDisposable
     private async Task HandleClientAsync(TcpClient tcp)
     {
         using var _ = tcp;
-        await using var stream = tcp.GetStream();
+        tcp.NoDelay = true;
+        await using var stream = new MeasuredStream(tcp.GetStream(), this);
         using var reader = new StreamReader(stream, Encoding.ASCII, detectEncodingFromByteOrderMarks: false, bufferSize: 1024, leaveOpen: true);
         await using var writer = new StreamWriter(stream, Encoding.ASCII, bufferSize: 1024, leaveOpen: true)
         {
@@ -106,7 +112,7 @@ internal sealed class LoopbackImapServer : IAsyncDisposable
             AutoFlush = true,
         };
 
-        await writer.WriteLineAsync("* OK [CAPABILITY IMAP4rev1 AUTH=PLAIN AUTH=LOGIN LOGIN NAMESPACE] IMAP ready")
+        await writer.WriteLineAsync($"* OK [CAPABILITY IMAP4rev1 {Authentication.ImapCapabilities} NAMESPACE] IMAP ready")
             .ConfigureAwait(false);
 
         string? selectedPath = null;
@@ -128,8 +134,22 @@ internal sealed class LoopbackImapServer : IAsyncDisposable
             var tag = parts[0];
             var command = parts.Length > 1 ? parts[1] : string.Empty;
             var upper = command.ToUpperInvariant();
+            Interlocked.Increment(ref _commands);
 
-            if (upper.StartsWith("AUTHENTICATE PLAIN", StringComparison.Ordinal))
+            if (upper.StartsWith("AUTHENTICATE XOAUTH2", StringComparison.Ordinal))
+            {
+                var valid = await Authentication.AcceptOAuthAsync(command, "+", reader, writer, _username, _password)
+                    .ConfigureAwait(false);
+                await writer.WriteLineAsync(valid && !_rejectAuth
+                    ? $"{tag} OK AUTHENTICATE completed"
+                    : $"{tag} NO AUTHENTICATE failed").ConfigureAwait(false);
+            }
+            else if ((upper.StartsWith("AUTHENTICATE ", StringComparison.Ordinal)
+                     || upper.StartsWith("LOGIN ", StringComparison.Ordinal)) && !Authentication.AllowPassword())
+            {
+                await writer.WriteLineAsync($"{tag} NO Password authentication disabled").ConfigureAwait(false);
+            }
+            else if (upper.StartsWith("AUTHENTICATE PLAIN", StringComparison.Ordinal))
             {
                 string? payload = null;
                 var tokens = command.Split(' ', StringSplitOptions.RemoveEmptyEntries);
@@ -182,7 +202,8 @@ internal sealed class LoopbackImapServer : IAsyncDisposable
             }
             else if (upper.StartsWith("CAPABILITY", StringComparison.Ordinal))
             {
-                await writer.WriteLineAsync("* CAPABILITY IMAP4rev1 IDLE MOVE AUTH=PLAIN AUTH=LOGIN LOGIN NAMESPACE")
+                var uidPlus = DisableUidPlus ? "" : " UIDPLUS";
+                await writer.WriteLineAsync($"* CAPABILITY IMAP4rev1 IDLE MOVE{uidPlus} UNSELECT {Authentication.ImapCapabilities} NAMESPACE")
                     .ConfigureAwait(false);
                 await writer.WriteLineAsync($"{tag} OK CAPABILITY completed").ConfigureAwait(false);
             }
@@ -200,12 +221,16 @@ internal sealed class LoopbackImapServer : IAsyncDisposable
                 IReadOnlyList<string> attrs = name.EndsWith('/')
                     ? ["Noselect"]
                     : [];
-                _mailboxes.Add(new SeededMailbox(path, attrs, []));
+                lock (_mailboxes)
+                    _mailboxes.Add(new SeededMailbox(path, attrs, []));
                 await writer.WriteLineAsync($"{tag} OK CREATE completed").ConfigureAwait(false);
             }
             else if (upper.StartsWith("LIST", StringComparison.Ordinal))
             {
-                foreach (var mailbox in _mailboxes)
+                SeededMailbox[] snapshot;
+                lock (_mailboxes)
+                    snapshot = _mailboxes.ToArray();
+                foreach (var mailbox in snapshot)
                 {
                     var attrs = string.Join(' ', mailbox.Attributes.Select(a => "\\" + a));
                     if (attrs.Length == 0)
@@ -222,6 +247,18 @@ internal sealed class LoopbackImapServer : IAsyncDisposable
                 }
 
                 await writer.WriteLineAsync($"{tag} OK LIST completed").ConfigureAwait(false);
+            }
+            else if (upper.StartsWith("STATUS ", StringComparison.Ordinal))
+            {
+                var path = Unquote(command[7..command.LastIndexOf('(')]);
+                var mailbox = FindMailbox(path);
+                if (mailbox is null)
+                {
+                    await writer.WriteLineAsync($"{tag} NO Missing mailbox");
+                    continue;
+                }
+                await writer.WriteLineAsync($"* STATUS \"{path}\" (UIDVALIDITY {mailbox.UidValidity})");
+                await writer.WriteLineAsync($"{tag} OK STATUS completed");
             }
             else if (upper == "IDLE")
             {
@@ -253,93 +290,86 @@ internal sealed class LoopbackImapServer : IAsyncDisposable
                 var count = mailbox?.Messages.Count ?? 0;
                 await writer.WriteLineAsync($"* {count} EXISTS").ConfigureAwait(false);
                 await writer.WriteLineAsync("* 0 RECENT").ConfigureAwait(false);
-                await writer.WriteLineAsync("* OK [UIDVALIDITY 1] UIDs valid").ConfigureAwait(false);
-                await writer.WriteLineAsync($"* OK [UIDNEXT {count + 1}] Predicted next UID")
+                await writer.WriteLineAsync($"* OK [UIDVALIDITY {mailbox?.UidValidity}] UIDs valid").ConfigureAwait(false);
+                await writer.WriteLineAsync($"* OK [UIDNEXT {mailbox?.UidNext}] Predicted next UID")
                     .ConfigureAwait(false);
                 await writer.WriteLineAsync("* FLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft)")
                     .ConfigureAwait(false);
-                await writer.WriteLineAsync("* OK [PERMANENTFLAGS (\\Deleted \\Seen \\*)] Limited")
+                await writer.WriteLineAsync("* OK [PERMANENTFLAGS (\\Deleted \\Seen \\Flagged \\*)] Limited")
                     .ConfigureAwait(false);
                 var access = upper.StartsWith("EXAMINE", StringComparison.Ordinal) ? "READ-ONLY" : "READ-WRITE";
                 await writer.WriteLineAsync($"{tag} OK [{access}] completed").ConfigureAwait(false);
             }
-            else if (upper.Contains("MOVE", StringComparison.Ordinal))
+            else if (upper is "UNSELECT" or "CLOSE")
             {
-                await writer.WriteLineAsync($"{tag} OK MOVE completed").ConfigureAwait(false);
+                selectedPath = null;
+                await writer.WriteLineAsync($"{tag} OK {upper} completed");
+            }
+            else if (upper.StartsWith("UID SEARCH ", StringComparison.Ordinal))
+            {
+                var uids = FindMailbox(selectedPath)!.Messages.Select(m => m.Uid);
+                if (selectedPath == IncompleteSearchPath)
+                    uids = uids.SkipLast(1);
+                await writer.WriteLineAsync(("* SEARCH " + string.Join(' ', uids)).TrimEnd());
+                await writer.WriteLineAsync($"{tag} OK SEARCH completed");
+            }
+            else if (upper.StartsWith("UID MOVE ", StringComparison.Ordinal)
+                     || upper.StartsWith("UID COPY ", StringComparison.Ordinal))
+            {
+                var args = command.Split(' ', 4);
+                var uid = uint.Parse(args[2]);
+                var copy = args[1].Equals("COPY", StringComparison.OrdinalIgnoreCase);
+                var result = Transfer(selectedPath!, uid, Unquote(args[3]), copy);
+                if (result is not { } moved)
+                {
+                    await writer.WriteLineAsync($"{tag} NO Transfer failed");
+                    continue;
+                }
+                if (copy)
+                {
+                    await writer.WriteLineAsync($"{tag} OK [COPYUID {moved.Epoch} {uid} {moved.Uid}] Copied");
+                    continue;
+                }
+                await writer.WriteLineAsync($"* OK [COPYUID {moved.Epoch} {uid} {moved.Uid}] Moved");
+                await writer.WriteLineAsync($"* {moved.Sequence} EXPUNGE");
+                await writer.WriteLineAsync($"{tag} OK MOVE completed");
             }
             else if (upper.Contains("FETCH", StringComparison.Ordinal))
             {
-                var mailbox = FindMailbox(selectedPath);
-                if (mailbox is null || mailbox.Messages.Count == 0)
+                if (!await FetchAsync(writer, stream, selectedPath!, upper))
+                    return;
+                await writer.WriteLineAsync($"{tag} OK FETCH completed");
+            }
+            else if (upper.StartsWith("UID STORE ", StringComparison.Ordinal))
+            {
+                var args = upper.Split(' ', 5);
+                var request = Interlocked.Increment(ref _stores);
+                var star = args[4].Contains("\\FLAGGED", StringComparison.Ordinal);
+                if (!RejectStore && args[4].Contains("\\DELETED", StringComparison.Ordinal))
+                    SetDeleted(selectedPath!, ParseUidSet(command)!, args[3].StartsWith('+'));
+                else if (RejectStore || !Store(selectedPath!, uint.Parse(args[2]), star, args[3].StartsWith('+')))
                 {
-                    await writer.WriteLineAsync($"{tag} OK FETCH completed").ConfigureAwait(false);
+                    await writer.WriteLineAsync($"{tag} NO STORE failed");
                     continue;
                 }
-
-                var onlyUids = ParseUidSet(command);
-                var wantBody = upper.Contains("BODY.PEEK[]", StringComparison.Ordinal)
-                               || upper.Contains("BODY[]", StringComparison.Ordinal)
-                               || upper.Contains("RFC822", StringComparison.Ordinal);
-
-                for (var i = 0; i < mailbox.Messages.Count; i++)
-                {
-                    var msg = mailbox.Messages[i];
-                    var seq = i + 1;
-                    var uid = msg.Uid;
-                    if (onlyUids is not null && !onlyUids.Contains(uid))
-                    {
-                        continue;
-                    }
-                    var flags = msg.IsRead || _seen.Contains((selectedPath ?? string.Empty, uid)) ? "\\Seen" : "";
-                    var flagPart = string.IsNullOrEmpty(flags) ? "FLAGS ()" : $"FLAGS ({flags})";
-                    var date = msg.InternalDate.ToString("dd-MMM-yyyy HH:mm:ss +0000",
-                        System.Globalization.CultureInfo.InvariantCulture);
-
-                    if (wantBody)
-                    {
-                        var bytes = Encoding.ASCII.GetBytes(msg.Rfc822);
-                        await writer
-                            .WriteLineAsync(
-                                $"* {seq} FETCH (UID {uid} {flagPart} INTERNALDATE \"{date}\" BODY[] {{{bytes.Length}}}")
-                            .ConfigureAwait(false);
-                        await stream.WriteAsync(bytes).ConfigureAwait(false);
-                        await writer.WriteLineAsync(")").ConfigureAwait(false);
-                    }
-                    else
-                    {
-                        // Only items MailKit requests for our summary fetch — avoid broken ENVELOPE/BODYSTRUCTURE.
-                        await writer
-                            .WriteLineAsync(
-                                $"* {seq} FETCH (UID {uid} {flagPart} INTERNALDATE \"{date}\")")
-                            .ConfigureAwait(false);
-                    }
-                }
-
-                await writer.WriteLineAsync($"{tag} OK FETCH completed").ConfigureAwait(false);
+                if (request == DropAfterStoreNumber)
+                    return;
+                await writer.WriteLineAsync($"{tag} OK STORE completed");
             }
-            else if (upper.Contains("STORE", StringComparison.Ordinal))
+            else if (upper == "EXPUNGE" || upper.StartsWith("UID EXPUNGE ", StringComparison.Ordinal))
             {
-                var mailbox = FindMailbox(selectedPath);
-                var add = System.Text.RegularExpressions.Regex.Match(
-                    command,
-                    @"(?:UID\s+)?STORE\s+(\d+)\s+\+FLAGS",
-                    System.Text.RegularExpressions.RegexOptions.IgnoreCase);
-                var remove = System.Text.RegularExpressions.Regex.Match(
-                    command,
-                    @"(?:UID\s+)?STORE\s+(\d+)\s+-FLAGS",
-                    System.Text.RegularExpressions.RegexOptions.IgnoreCase);
-                if (mailbox is not null && add.Success && uint.TryParse(add.Groups[1].Value, out var storedUid))
-                {
-                    _seen.Add((mailbox.Path, storedUid));
-                }
-                else if (mailbox is not null && remove.Success && uint.TryParse(remove.Groups[1].Value, out var unseenUid))
-                {
-                    _seen.Remove((mailbox.Path, unseenUid));
-                }
-
-                await writer.WriteLineAsync($"{tag} OK STORE completed").ConfigureAwait(false);
-            }            else if (upper.StartsWith("LOGOUT", StringComparison.Ordinal))
+                foreach (int sequence in Expunge(selectedPath!, ParseUidSet(command)))
+                    await writer.WriteLineAsync($"* {sequence} EXPUNGE");
+                await writer.WriteLineAsync($"{tag} OK EXPUNGE completed");
+            }
+            else if (upper.StartsWith("LOGOUT", StringComparison.Ordinal))
             {
+                LogoutReceived.TrySetResult();
+                if (ReleaseLogout is { } held)
+                {
+                    await held.Task.WaitAsync(_cts.Token).ConfigureAwait(false);
+                    return;
+                }
                 await writer.WriteLineAsync("* BYE").ConfigureAwait(false);
                 await writer.WriteLineAsync($"{tag} OK LOGOUT completed").ConfigureAwait(false);
                 return;
@@ -358,8 +388,9 @@ internal sealed class LoopbackImapServer : IAsyncDisposable
             return null;
         }
 
-        return _mailboxes.FirstOrDefault(m =>
-            string.Equals(m.Path, path, StringComparison.OrdinalIgnoreCase));
+        lock (_mailboxes)
+            return _mailboxes.FirstOrDefault(m =>
+                string.Equals(m.Path, path, StringComparison.OrdinalIgnoreCase));
     }
 
     private bool CredentialsMatchPlain(string? payload)
@@ -394,7 +425,7 @@ internal sealed class LoopbackImapServer : IAsyncDisposable
     {
         var match = System.Text.RegularExpressions.Regex.Match(
             command,
-            @"UID\s+FETCH\s+([\d:,]+)",
+            @"UID\s+(?:FETCH|STORE|EXPUNGE)\s+([\d:,]+)",
             System.Text.RegularExpressions.RegexOptions.IgnoreCase);
         if (!match.Success)
         {
@@ -413,7 +444,8 @@ internal sealed class LoopbackImapServer : IAsyncDisposable
                      && uint.TryParse(bounds[0], out var start)
                      && uint.TryParse(bounds[1], out var end))
             {
-                for (var uid = start; uid <= end; uid++)
+                // MailKit may encode a newest-first page as "196:5".
+                for (var uid = Math.Min(start, end); uid <= Math.Max(start, end) && uid != 0; uid++)
                 {
                     uids.Add(uid);
                 }
@@ -437,7 +469,11 @@ internal sealed class LoopbackImapServer : IAsyncDisposable
 internal sealed record SeededMailbox(
     string Path,
     IReadOnlyList<string> Attributes,
-    IReadOnlyList<SeededImapMessage> Messages);
+    IReadOnlyList<SeededImapMessage> Messages)
+{
+    public uint UidValidity { get; init; } = 1;
+    public uint UidNext { get; init; } = Messages.Count == 0 ? 1 : Messages.Max(m => m.Uid) + 1;
+}
 
 internal sealed record SeededImapMessage(
     uint Uid,
@@ -448,6 +484,10 @@ internal sealed record SeededImapMessage(
     string BodyText,
     IReadOnlyList<SeededImapAttachment>? Attachments = null)
 {
+    public bool IsFlagged { get; init; }
+
+    public bool Deleted { get; init; }
+
     public string? HtmlBody { get; init; }
 
     public string? InternetMessageId { get; init; }

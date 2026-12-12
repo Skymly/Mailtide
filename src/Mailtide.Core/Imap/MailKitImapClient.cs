@@ -14,20 +14,24 @@ public sealed class MailKitImapClientFactory : IImapClientFactory
     public IImapClient Create() => new MailKitImapClient();
 }
 
-internal sealed class MailKitImapClient : IImapClient
+internal sealed partial class MailKitImapClient : IImapClient
 {
     private ImapClient? _client;
 
-    public async Task ConnectAndAuthenticateAsync(
-        string host,
-        int port,
-        string username,
-        string password,
-        CancellationToken cancellationToken = default)
+    public Task ConnectAndAuthenticateAsync(string host, int port, string username, string password,
+        CancellationToken cancellationToken = default) =>
+        ConnectAsync(host, port, username, password, CredentialKind.Password, cancellationToken);
+
+    public Task ConnectWithOAuthAsync(string host, int port, string username, string accessToken,
+        CancellationToken cancellationToken = default) =>
+        ConnectAsync(host, port, username, accessToken, CredentialKind.OAuth, cancellationToken);
+
+    private async Task ConnectAsync(string host, int port, string username, string secret,
+        CredentialKind kind, CancellationToken cancellationToken)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(host);
         ArgumentException.ThrowIfNullOrWhiteSpace(username);
-        ArgumentNullException.ThrowIfNull(password);
+        ArgumentNullException.ThrowIfNull(secret);
 
         _client?.Dispose();
         _client = new ImapClient();
@@ -37,8 +41,7 @@ internal sealed class MailKitImapClient : IImapClient
             await _client
                 .ConnectAsync(host, port, MailTls.SocketOptions(host, port), cancellationToken)
                 .ConfigureAwait(false);
-            await _client
-                .AuthenticateAsync(username, password, cancellationToken)
+            await MailAuthentication.AuthenticateAsync(_client, kind, username, secret, cancellationToken)
                 .ConfigureAwait(false);
         }
         catch (AuthenticationException ex)
@@ -53,18 +56,32 @@ internal sealed class MailKitImapClient : IImapClient
         }
     }
 
-    public async Task<IReadOnlyList<RemoteMailbox>> ListMailboxesAsync(
-        CancellationToken cancellationToken = default)
+    public Task<IReadOnlyList<RemoteMailbox>> ListMailboxesAsync(CancellationToken cancellationToken = default) =>
+        ListMailboxesCoreAsync(null, cancellationToken);
+
+    public async Task<RemoteMailbox> RequireMailboxIdentityAsync(
+        string path, uint? expected, CancellationToken cancellationToken)
+    {
+        // Refresh LIST attributes for role checks, but STATUS only the target.
+        var current = (await ListMailboxesCoreAsync(path, cancellationToken).ConfigureAwait(false)).SingleOrDefault();
+        if (current is null || (expected.HasValue && current.UidValidity != expected))
+            throw new ImapProtocolException("Mailbox identity changed. Sync before retrying.");
+        return current;
+    }
+
+    private async Task<IReadOnlyList<RemoteMailbox>> ListMailboxesCoreAsync(
+        string? onlyPath, CancellationToken cancellationToken)
     {
         var client = EnsureAuthenticated();
 
         try
         {
-            var folders = new Dictionary<string, IMailFolder>(StringComparer.OrdinalIgnoreCase);
+            var folders = new Dictionary<string, IMailFolder>(StringComparer.Ordinal);
 
             void Add(IMailFolder folder)
             {
-                folders[folder.FullName] = folder;
+                if (onlyPath is null || folder.FullName == onlyPath)
+                    folders[folder.FullName] = folder;
             }
 
             Add(client.Inbox);
@@ -79,28 +96,24 @@ internal sealed class MailKitImapClient : IImapClient
                 }
             }
 
+            var available = new List<RemoteMailbox>();
             foreach (var folder in folders.Values)
             {
-                try
-                {
-                    await folder.StatusAsync(StatusItems.UidValidity, cancellationToken)
-                        .ConfigureAwait(false);
-                }
-                catch (Exception ex) when (ex is not OperationCanceledException)
-                {
-                    // 0 stays unknown — not a confirmed epoch to persist or reuse mappings against.
-                    _ = ex;
-                }
+                if ((folder.Attributes & (FolderAttributes.NoSelect | FolderAttributes.NonExistent)) != 0)
+                    continue;
+
+                // STATUS on the selected folder can return stale cached information.
+                if (folder.IsOpen)
+                    await folder.CloseAsync(expunge: false, cancellationToken).ConfigureAwait(false);
+                // A failed STATUS must not silently reuse a cached epoch from a pooled session.
+                await folder.StatusAsync(StatusItems.UidValidity, cancellationToken).ConfigureAwait(false);
+                if (folder.UidValidity == 0)
+                    throw new ImapProtocolException("UIDVALIDITY unavailable.");
+                available.Add(new RemoteMailbox(folder.Name, folder.FullName, MapRole(folder.Attributes, folder.Name))
+                    { UidValidity = folder.UidValidity });
             }
 
-            return folders.Values
-                .Select(folder => new RemoteMailbox(
-                    Name: folder.Name,
-                    Path: folder.FullName,
-                    Role: MapRole(folder.Attributes, folder.Name))
-                {
-                    UidValidity = folder.UidValidity,
-                })
+            return available
                 .OrderBy(m => m.Path, StringComparer.OrdinalIgnoreCase)
                 .ToList();
         }
@@ -305,6 +318,32 @@ internal sealed class MailKitImapClient : IImapClient
         }
     }
 
+    public async Task StoreFlagAsync(string path, uint epoch, string remoteId, bool star, bool value,
+        CancellationToken cancellationToken)
+    {
+        var folder = await EnsureAuthenticated().GetFolderAsync(path, cancellationToken).ConfigureAwait(false);
+        var access = await folder.OpenAsync(FolderAccess.ReadWrite, cancellationToken).ConfigureAwait(false);
+        if (epoch == 0 || folder.UidValidity != epoch)
+            throw new InvalidOperationException("Mailbox identity changed. Sync before retrying.");
+
+        var flag = star ? MessageFlags.Flagged : MessageFlags.Seen;
+        if (access != FolderAccess.ReadWrite || !folder.PermanentFlags.HasFlag(flag))
+            throw new FlagRejectedException();
+
+        var uid = new UniqueId(uint.Parse(remoteId, System.Globalization.CultureInfo.InvariantCulture));
+        try
+        {
+            if (value)
+                await folder.AddFlagsAsync(uid, flag, true, cancellationToken).ConfigureAwait(false);
+            else
+                await folder.RemoveFlagsAsync(uid, flag, true, cancellationToken).ConfigureAwait(false);
+        }
+        catch (ImapCommandException)
+        {
+            throw new FlagRejectedException();
+        }
+    }
+
     public async Task SetSeenAsync(
         string mailboxPath,
         string remoteId,
@@ -410,11 +449,20 @@ internal sealed class MailKitImapClient : IImapClient
         }
     }
 
-    public async Task<string?> MoveAsync(
+    public Task<string?> MoveAsync(
         string sourceMailboxPath,
         string destinationMailboxPath,
         string remoteId,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default) =>
+        MoveCoreAsync(sourceMailboxPath, null, destinationMailboxPath, null, remoteId, cancellationToken);
+
+    public Task<string?> MoveCheckedAsync(string sourceMailboxPath, uint sourceEpoch,
+        string destinationMailboxPath, string remoteId, CancellationToken cancellationToken = default,
+        uint? destinationEpoch = null) =>
+        MoveCoreAsync(sourceMailboxPath, sourceEpoch, destinationMailboxPath, destinationEpoch, remoteId, cancellationToken);
+
+    private async Task<string?> MoveCoreAsync(string sourceMailboxPath, uint? sourceEpoch,
+        string destinationMailboxPath, uint? destinationEpoch, string remoteId, CancellationToken cancellationToken)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(sourceMailboxPath);
         ArgumentException.ThrowIfNullOrWhiteSpace(destinationMailboxPath);
@@ -428,12 +476,43 @@ internal sealed class MailKitImapClient : IImapClient
             }
 
             var source = await client.GetFolderAsync(sourceMailboxPath, cancellationToken).ConfigureAwait(false);
-            await source.OpenAsync(FolderAccess.ReadWrite, cancellationToken).ConfigureAwait(false);
+            var access = await source.OpenAsync(FolderAccess.ReadWrite, cancellationToken).ConfigureAwait(false);
+            var sourceUid = new UniqueId(uidValue);
+            if (sourceEpoch is { } epoch)
+            {
+                if (access != FolderAccess.ReadWrite || epoch == 0 || source.UidValidity != epoch)
+                    throw new ImapProtocolException("Mailbox identity or access changed. Sync before retrying.");
+
+                // An IMAP server may acknowledge a request for a vanished UID as a no-op.
+                var found = await source.FetchAsync([sourceUid], MessageSummaryItems.UniqueId, cancellationToken)
+                    .ConfigureAwait(false);
+                if (!found.Any(m => m.UniqueId == sourceUid))
+                    throw new ImapProtocolException("Message no longer exists. Sync before retrying.");
+            }
             var destination = await client.GetFolderAsync(destinationMailboxPath, cancellationToken).ConfigureAwait(false);
-            var moved = await source
-                .MoveToAsync(new UniqueId(uidValue), destination, cancellationToken)
-                .ConfigureAwait(false);
-            return moved is { IsValid: true } uid ? uid.Id.ToString() : null;
+            if (destinationEpoch is { } expected)
+            {
+                await destination.StatusAsync(StatusItems.UidValidity, cancellationToken).ConfigureAwait(false);
+                if (expected == 0 || destination.UidValidity != expected)
+                    throw new ImapProtocolException("Destination identity changed. Sync before retrying.");
+            }
+            cancellationToken.ThrowIfCancellationRequested();
+            try
+            {
+                var moved = await source.MoveToAsync(sourceUid, destination, cancellationToken).ConfigureAwait(false);
+                if (destinationEpoch.HasValue && moved is { Validity: > 0 } copy && copy.Validity != destinationEpoch)
+                    throw new InvalidOperationException("Destination identity changed during MOVE.");
+                return moved is { IsValid: true } uid ? uid.Id.ToString() : null;
+            }
+            catch (Exception ex) when (ex is not ImapCommandException || !client.Capabilities.HasFlag(ImapCapabilities.Move))
+            {
+                // On servers without MOVE a failed COPY/STORE sequence can already have created a copy.
+                throw new MoveUnconfirmedException(ex);
+            }
+        }
+        catch (MoveUnconfirmedException)
+        {
+            throw;
         }
         catch (AuthenticationException ex)
         {
@@ -445,11 +524,16 @@ internal sealed class MailKitImapClient : IImapClient
         }
     }
 
-    public async Task<string> CopyAsync(
-        string sourceMailboxPath,
-        string destinationMailboxPath,
-        string remoteId,
-        CancellationToken cancellationToken = default)
+    public Task<string> CopyAsync(string sourceMailboxPath, string destinationMailboxPath, string remoteId,
+        CancellationToken cancellationToken = default) =>
+        CopyCoreAsync(sourceMailboxPath, null, destinationMailboxPath, null, remoteId, cancellationToken);
+
+    public Task<string> CopyCheckedAsync(string sourcePath, uint sourceEpoch,
+        string destinationPath, uint destinationEpoch, string remoteId, CancellationToken ct) =>
+        CopyCoreAsync(sourcePath, sourceEpoch, destinationPath, destinationEpoch, remoteId, ct);
+
+    private async Task<string> CopyCoreAsync(string sourceMailboxPath, uint? sourceEpoch,
+        string destinationMailboxPath, uint? destinationEpoch, string remoteId, CancellationToken cancellationToken)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(sourceMailboxPath);
         ArgumentException.ThrowIfNullOrWhiteSpace(destinationMailboxPath);
@@ -464,13 +548,25 @@ internal sealed class MailKitImapClient : IImapClient
 
             var sourceUid = new UniqueId(uidValue);
             var source = await client.GetFolderAsync(sourceMailboxPath, cancellationToken).ConfigureAwait(false);
-            await source.OpenAsync(FolderAccess.ReadWrite, cancellationToken).ConfigureAwait(false);
+            await source.OpenAsync(FolderAccess.ReadOnly, cancellationToken).ConfigureAwait(false);
+            if (sourceEpoch.HasValue && (sourceEpoch == 0 || source.UidValidity != sourceEpoch))
+                throw new ImapProtocolException("Source identity changed. Sync before retrying.");
             var destination = await client.GetFolderAsync(destinationMailboxPath, cancellationToken).ConfigureAwait(false);
+            if (destinationEpoch.HasValue)
+            {
+                await destination.StatusAsync(StatusItems.UidValidity, cancellationToken).ConfigureAwait(false);
+                if (destinationEpoch == 0 || destination.UidValidity != destinationEpoch)
+                    throw new ImapProtocolException("Destination identity changed. Sync before retrying.");
+                if (!client.Capabilities.HasFlag(ImapCapabilities.UidPlus))
+                    throw new ImapProtocolException("The server cannot report the copied Message's UID.");
+            }
             var destUid = await source.CopyToAsync(sourceUid, destination, cancellationToken).ConfigureAwait(false);
             if (destUid is not { Id: not 0 } copied)
             {
                 throw new ImapProtocolException("IMAP COPY did not return a destination UID.");
             }
+            if (destinationEpoch.HasValue && copied.Validity != destinationEpoch)
+                throw new ImapProtocolException("Destination changed during COPY. Sync and check both Mailboxes.");
 
             return copied.Id.ToString();
         }
@@ -581,25 +677,42 @@ internal sealed class MailKitImapClient : IImapClient
         }
     }
 
-    public async Task ExpungeAllAsync(
-        string mailboxPath,
-        CancellationToken cancellationToken = default)
+    private static async Task<IMailFolder> OpenForDeleteAsync(ImapClient client, string path, uint? epoch,
+        CancellationToken ct)
+    {
+        var folder = await client.GetFolderAsync(path, ct).ConfigureAwait(false);
+        var access = await folder.OpenAsync(FolderAccess.ReadWrite, ct).ConfigureAwait(false);
+        if (access != FolderAccess.ReadWrite || !folder.PermanentFlags.HasFlag(MessageFlags.Deleted)
+            || (epoch.HasValue && (epoch == 0 || folder.UidValidity != epoch)))
+            throw new ImapProtocolException("Mailbox identity or access changed. Sync before retrying.");
+        return folder;
+    }
+
+    public Task ExpungeAllAsync(string mailboxPath, CancellationToken cancellationToken = default) =>
+        ExpungeAllCoreAsync(mailboxPath, null, cancellationToken);
+
+    public Task ExpungeAllCheckedAsync(string path, uint epoch, CancellationToken ct) =>
+        ExpungeAllCoreAsync(path, epoch, ct);
+
+    private async Task ExpungeAllCoreAsync(string mailboxPath, uint? epoch, CancellationToken cancellationToken)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(mailboxPath);
         var client = EnsureAuthenticated();
         try
         {
-            var folder = await client.GetFolderAsync(mailboxPath, cancellationToken).ConfigureAwait(false);
-            await folder.OpenAsync(FolderAccess.ReadWrite, cancellationToken).ConfigureAwait(false);
+            var folder = await OpenForDeleteAsync(client, mailboxPath, epoch, cancellationToken).ConfigureAwait(false);
+            var count = folder.Count;
             var uids = await folder.SearchAsync(SearchQuery.All, cancellationToken).ConfigureAwait(false);
-            if (uids.Count > 0)
-            {
-                await folder
-                    .AddFlagsAsync(uids, MessageFlags.Deleted, silent: true, cancellationToken)
-                    .ConfigureAwait(false);
-            }
-
-            await folder.ExpungeAsync(cancellationToken).ConfigureAwait(false);
+            if (count != folder.Count || count != uids.Count || (epoch.HasValue && folder.UidValidity != epoch))
+                throw new ImapProtocolException("Incomplete listing or Mailbox identity changed during search.");
+            if (uids.Count == 0) return;
+            await folder.AddFlagsAsync(uids, MessageFlags.Deleted, silent: true, cancellationToken).ConfigureAwait(false);
+            if (epoch.HasValue && folder.UidValidity != epoch)
+                throw new ImapProtocolException("Mailbox identity changed during deletion.");
+            if (client.Capabilities.HasFlag(ImapCapabilities.UidPlus))
+                await folder.ExpungeAsync(uids, cancellationToken).ConfigureAwait(false);
+            else
+                await folder.ExpungeAsync(cancellationToken).ConfigureAwait(false);
         }
         catch (AuthenticationException ex)
         {
@@ -611,10 +724,14 @@ internal sealed class MailKitImapClient : IImapClient
         }
     }
 
-    public async Task ExpungeAsync(
-        string mailboxPath,
-        string remoteId,
-        CancellationToken cancellationToken = default)
+    public Task ExpungeAsync(string mailboxPath, string remoteId, CancellationToken cancellationToken = default) =>
+        ExpungeCoreAsync(mailboxPath, null, remoteId, cancellationToken);
+
+    public Task ExpungeCheckedAsync(string path, uint epoch, string remoteId, CancellationToken ct) =>
+        ExpungeCoreAsync(path, epoch, remoteId, ct);
+
+    private async Task ExpungeCoreAsync(string mailboxPath, uint? epoch, string remoteId,
+        CancellationToken cancellationToken)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(mailboxPath);
         ArgumentException.ThrowIfNullOrWhiteSpace(remoteId);
@@ -626,12 +743,17 @@ internal sealed class MailKitImapClient : IImapClient
                 throw new ImapProtocolException("IMAP protocol failure.", new FormatException($"RemoteId '{remoteId}' is not a UID."));
             }
 
-            var folder = await client.GetFolderAsync(mailboxPath, cancellationToken).ConfigureAwait(false);
-            await folder.OpenAsync(FolderAccess.ReadWrite, cancellationToken).ConfigureAwait(false);
+            // A plain EXPUNGE could also delete another client's concurrently
+            // flagged messages. Check support before setting any Deleted flag.
+            if (!client.Capabilities.HasFlag(ImapCapabilities.UidPlus))
+                throw new ImapProtocolException("The server does not support targeted deletion.");
+            var folder = await OpenForDeleteAsync(client, mailboxPath, epoch, cancellationToken).ConfigureAwait(false);
             var uid = new UniqueId(uidValue);
             await folder
                 .AddFlagsAsync(uid, MessageFlags.Deleted, silent: true, cancellationToken)
                 .ConfigureAwait(false);
+            if (epoch.HasValue && folder.UidValidity != epoch)
+                throw new ImapProtocolException("Mailbox identity changed during deletion.");
             await folder.ExpungeAsync(new[] { uid }, cancellationToken).ConfigureAwait(false);
         }
         catch (AuthenticationException ex)
@@ -716,7 +838,9 @@ internal sealed class MailKitImapClient : IImapClient
         {
             if (_client.IsConnected)
             {
-                await _client.DisconnectAsync(quit: true).ConfigureAwait(false);
+                // LOGOUT is best effort. Do not leave shutdown waiting on a silent peer.
+                using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(1));
+                await _client.DisconnectAsync(quit: true, deadline.Token).ConfigureAwait(false);
             }
         }
         catch

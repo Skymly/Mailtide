@@ -41,3 +41,9 @@ public sealed class ImapProtocolException : Exception
     {
     }
 }
+
+internal sealed class FlagRejectedException : Exception;
+
+/// <summary>MOVE may have run. Do not issue another MOVE until the Account has been reconciled.</summary>
+public sealed class MoveUnconfirmedException(Exception innerException)
+    : Exception("Move could not be confirmed. Sync and check both Mailboxes before retrying.", innerException);

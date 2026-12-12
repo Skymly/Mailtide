@@ -14,29 +14,32 @@ public sealed class MailKitSmtpClientFactory : ISmtpClientFactory
 
 internal sealed class MailKitSmtpClient : ISmtpClient
 {
-    private SmtpClient? _client;
+    private SubmissionClient? _client;
 
-    public async Task ConnectAndAuthenticateAsync(
-        string host,
-        int port,
-        string username,
-        string password,
-        CancellationToken cancellationToken = default)
+    public Task ConnectAndAuthenticateAsync(string host, int port, string username, string password,
+        CancellationToken cancellationToken = default) =>
+        ConnectAsync(host, port, username, password, CredentialKind.Password, cancellationToken);
+
+    public Task ConnectWithOAuthAsync(string host, int port, string username, string accessToken,
+        CancellationToken cancellationToken = default) =>
+        ConnectAsync(host, port, username, accessToken, CredentialKind.OAuth, cancellationToken);
+
+    private async Task ConnectAsync(string host, int port, string username, string secret,
+        CredentialKind kind, CancellationToken cancellationToken)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(host);
         ArgumentException.ThrowIfNullOrWhiteSpace(username);
-        ArgumentNullException.ThrowIfNull(password);
+        ArgumentNullException.ThrowIfNull(secret);
 
         _client?.Dispose();
-        _client = new SmtpClient();
+        _client = new SubmissionClient();
 
         try
         {
             await _client
                 .ConnectAsync(host, port, MailTls.SocketOptions(host, port), cancellationToken)
                 .ConfigureAwait(false);
-            await _client
-                .AuthenticateAsync(username, password, cancellationToken)
+            await MailAuthentication.AuthenticateAsync(_client, kind, username, secret, cancellationToken)
                 .ConfigureAwait(false);
         }
         catch (AuthenticationException ex)
@@ -55,10 +58,11 @@ internal sealed class MailKitSmtpClient : ISmtpClient
     {
         ArgumentNullException.ThrowIfNull(message);
         var client = EnsureAuthenticated();
+        client.RecipientAccepted = false;
 
         try
         {
-            var mime = new MimeMessage();
+            using var mime = new MimeMessage();
             mime.From.Add(MailboxAddress.Parse(message.FromAddress));
             foreach (var to in message.ToAddresses)
             {
@@ -115,6 +119,14 @@ internal sealed class MailKitSmtpClient : ISmtpClient
         {
             throw new SmtpAuthenticationException("SMTP authentication failed.", ex);
         }
+        catch (SmtpCommandException ex) when ((int)ex.StatusCode is >= 400 and <= 599)
+        {
+            throw new SmtpProtocolException("SMTP submission rejected.", ex);
+        }
+        catch (Exception ex) when (client.RecipientAccepted && ex is not OperationCanceledException)
+        {
+            throw new SmtpSubmissionUnconfirmedException(ex);
+        }
         catch (Exception ex) when (ex is not OperationCanceledException and not SmtpAuthenticationException)
         {
             throw new SmtpProtocolException("SMTP protocol failure.", ex);
@@ -137,7 +149,10 @@ internal sealed class MailKitSmtpClient : ISmtpClient
         {
             if (_client.IsConnected)
             {
-                await _client.DisconnectAsync(quit: true).ConfigureAwait(false);
+                // QUIT cannot change the DATA result. A peer that never answers
+                // it must not hold the Account lease through application shutdown.
+                using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(1));
+                await _client.DisconnectAsync(quit: true, deadline.Token).ConfigureAwait(false);
             }
         }
         catch
@@ -151,7 +166,7 @@ internal sealed class MailKitSmtpClient : ISmtpClient
         }
     }
 
-    private SmtpClient EnsureAuthenticated()
+    private SubmissionClient EnsureAuthenticated()
     {
         if (_client is null || !_client.IsAuthenticated)
         {
@@ -161,4 +176,16 @@ internal sealed class MailKitSmtpClient : ISmtpClient
         return _client;
     }
 
+    // Before any RCPT succeeds, the server cannot have accepted the Message.
+    // Once a recipient is accepted, prefer manual verification on a broken wire.
+    private sealed class SubmissionClient : SmtpClient
+    {
+        public bool RecipientAccepted { get; set; }
+
+        protected override void OnRecipientAccepted(MimeMessage message, MailboxAddress mailbox, SmtpResponse response)
+        {
+            RecipientAccepted = true;
+            base.OnRecipientAccepted(message, mailbox, response);
+        }
+    }
 }

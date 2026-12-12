@@ -16,6 +16,7 @@ internal sealed class LoopbackSmtpServer : IAsyncDisposable
     private readonly string _password;
     private readonly bool _rejectAuth;
     private readonly List<string> _acceptedMessages = [];
+    private readonly List<string[]> _acceptedRecipients = [];
     private readonly object _gate = new();
 
     private LoopbackSmtpServer(
@@ -33,6 +34,31 @@ internal sealed class LoopbackSmtpServer : IAsyncDisposable
     }
 
     public int Port { get; }
+
+    public LoopbackAuthentication Authentication { get; } = new();
+
+    public bool DisconnectBeforeRecipient { get; set; }
+
+    public bool RejectMessage { get; set; }
+
+    public bool DropAcknowledgement { get; set; }
+
+    public TaskCompletionSource? ReleaseAcknowledgement { get; set; }
+
+    public TaskCompletionSource Accepted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    public TaskCompletionSource? ReleaseQuit { get; set; }
+
+    public TaskCompletionSource QuitReceived { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    public IReadOnlyList<string[]> AcceptedRecipients
+    {
+        get
+        {
+            lock (_gate)
+                return _acceptedRecipients.ToList();
+        }
+    }
 
     public IReadOnlyList<string> AcceptedMessages
     {
@@ -109,6 +135,7 @@ internal sealed class LoopbackSmtpServer : IAsyncDisposable
 
         await writer.WriteLineAsync("220 localhost ESMTP").ConfigureAwait(false);
         var data = new StringBuilder();
+        var recipients = new List<string>();
 
         while (true)
         {
@@ -122,9 +149,21 @@ internal sealed class LoopbackSmtpServer : IAsyncDisposable
             if (upper.StartsWith("EHLO", StringComparison.Ordinal) || upper.StartsWith("HELO", StringComparison.Ordinal))
             {
                 await writer.WriteLineAsync("250-localhost").ConfigureAwait(false);
-                await writer.WriteLineAsync("250-AUTH LOGIN PLAIN").ConfigureAwait(false);
+                await writer.WriteLineAsync($"250-AUTH {Authentication.SmtpMechanisms}").ConfigureAwait(false);
                 await writer.WriteLineAsync("250-8BITMIME").ConfigureAwait(false);
                 await writer.WriteLineAsync("250 OK").ConfigureAwait(false);
+            }
+            else if (upper.StartsWith("AUTH XOAUTH2", StringComparison.Ordinal))
+            {
+                var valid = await Authentication.AcceptOAuthAsync(line, "334", reader, writer, _username, _password)
+                    .ConfigureAwait(false);
+                await writer.WriteLineAsync(valid && !_rejectAuth
+                    ? "235 Authentication successful"
+                    : "535 Authentication failed").ConfigureAwait(false);
+            }
+            else if (upper.StartsWith("AUTH ", StringComparison.Ordinal) && !Authentication.AllowPassword())
+            {
+                await writer.WriteLineAsync("535 Password authentication disabled").ConfigureAwait(false);
             }
             else if (upper.StartsWith("AUTH PLAIN", StringComparison.Ordinal))
             {
@@ -166,10 +205,16 @@ internal sealed class LoopbackSmtpServer : IAsyncDisposable
                     await writer.WriteLineAsync("235 Authentication successful").ConfigureAwait(false);
                 }
             }
-            else if (upper.StartsWith("MAIL FROM", StringComparison.Ordinal)
-                     || upper.StartsWith("RCPT TO", StringComparison.Ordinal)
-                     || upper == "RSET")
+            else if (upper.StartsWith("MAIL FROM", StringComparison.Ordinal) || upper == "RSET")
             {
+                recipients.Clear();
+                await writer.WriteLineAsync("250 OK").ConfigureAwait(false);
+            }
+            else if (upper.StartsWith("RCPT TO", StringComparison.Ordinal))
+            {
+                if (DisconnectBeforeRecipient)
+                    return;
+                recipients.Add(line.Split('<')[1].Split('>')[0]);
                 await writer.WriteLineAsync("250 OK").ConfigureAwait(false);
             }
             else if (upper == "DATA")
@@ -189,18 +234,36 @@ internal sealed class LoopbackSmtpServer : IAsyncDisposable
                         break;
                     }
 
-                    data.AppendLine(dataLine);
+                    data.Append(dataLine.StartsWith("..", StringComparison.Ordinal) ? dataLine[1..] : dataLine)
+                        .Append("\r\n");
                 }
 
+                if (RejectMessage)
+                {
+                    await writer.WriteLineAsync("554 Rejected for testing").ConfigureAwait(false);
+                    continue;
+                }
                 lock (_gate)
                 {
                     _acceptedMessages.Add(data.ToString());
+                    _acceptedRecipients.Add(recipients.ToArray());
                 }
 
+                Accepted.TrySetResult();
+                if (ReleaseAcknowledgement is { } release)
+                    await release.Task.WaitAsync(_cts.Token).ConfigureAwait(false);
+                if (DropAcknowledgement)
+                    return;
                 await writer.WriteLineAsync("250 OK: queued").ConfigureAwait(false);
             }
             else if (upper == "QUIT")
             {
+                QuitReceived.TrySetResult();
+                if (ReleaseQuit is { } held)
+                {
+                    await held.Task.WaitAsync(_cts.Token).ConfigureAwait(false);
+                    return;
+                }
                 await writer.WriteLineAsync("221 Bye").ConfigureAwait(false);
                 return;
             }

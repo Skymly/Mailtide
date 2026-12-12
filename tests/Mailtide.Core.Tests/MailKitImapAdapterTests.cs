@@ -355,6 +355,13 @@ public sealed class MailKitImapAdapterTests
                         InternalDate: new DateTimeOffset(2026, 8, 8, 12, 0, 0, TimeSpan.Zero),
                         IsRead: false,
                         BodyText: "gone"),
+                    new SeededImapMessage(
+                        Uid: 2,
+                        Subject: "Later",
+                        From: "bob@example.com",
+                        InternalDate: new DateTimeOffset(2026, 8, 8, 13, 0, 0, TimeSpan.Zero),
+                        IsRead: true,
+                        BodyText: "second"),
                 ]),
             new SeededMailbox(
                 Path: "Trash",
@@ -369,7 +376,20 @@ public sealed class MailKitImapAdapterTests
             "alice@example.com",
             "s3cret-password");
 
-        await client.MoveAsync("INBOX", "Trash", "1");
+        await Assert.ThrowsAsync<ImapProtocolException>(() =>
+            client.MoveCheckedAsync("INBOX", 2, "Trash", "1"));
+        await Assert.ThrowsAsync<ImapProtocolException>(() =>
+            client.MoveCheckedAsync("INBOX", 1, "Trash", "99"));
+        await Assert.ThrowsAsync<ImapProtocolException>(() =>
+            client.MoveCheckedAsync("INBOX", 0, "Trash", "1"));
+        await Assert.ThrowsAsync<ImapProtocolException>(() =>
+            client.MoveCheckedAsync("INBOX", 1, "Trash", "1", destinationEpoch: 0));
+        await Assert.ThrowsAsync<ImapProtocolException>(() =>
+            client.MoveCheckedAsync("INBOX", 1, "Trash", "1", destinationEpoch: 7));
+        Assert.AreEqual(0, server.Moves);
+        await client.MoveCheckedAsync("INBOX", 1, "Trash", "1", destinationEpoch: 1);
+        await client.MoveAsync("INBOX", "Trash", "2");
+        Assert.HasCount(2, server.Snapshot("Trash").Messages);
     }
 
     [TestMethod]

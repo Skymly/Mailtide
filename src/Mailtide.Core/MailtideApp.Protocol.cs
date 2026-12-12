@@ -46,12 +46,11 @@ public sealed partial class MailtideApp
         CancellationToken cancellationToken)
     {
         AccountImapEndpoint endpoint;
-        string? secret;
         await _dbGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
             var account = await RequireAccountAsync(accountId, cancellationToken).ConfigureAwait(false);
-            (endpoint, secret) = await BindImapEndpointAsync(account, cancellationToken).ConfigureAwait(false);
+            endpoint = ToImapEndpoint(account);
         }
         finally
         {
@@ -60,6 +59,10 @@ public sealed partial class MailtideApp
 
         try
         {
+            // A keyring unlock may require user interaction. Cached mail
+            // and unrelated Accounts must stay available while it is pending.
+            var secret = await _auth.RetrieveCredentialSecretAsync(endpoint.CredentialHandle, cancellationToken)
+                .ConfigureAwait(false);
             var protocolSecret = await ResolveImapSecretAsync(
                     endpoint,
                     secret,
@@ -75,7 +78,7 @@ public sealed partial class MailtideApp
 
             return new PreparedImap(endpoint, protocolSecret);
         }
-        catch (Exception ex) when (catchResolveFailures && ex is not OperationCanceledException)
+        catch (Exception ex) when (catchResolveFailures && (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested))
         {
             SetStatus(accountId, MapSyncError(ex));
             return null;
@@ -137,7 +140,8 @@ public sealed partial class MailtideApp
             endpoint.EmailAddress,
             protocolSecret,
             action,
-            cancellationToken);
+            cancellationToken,
+            endpoint.CredentialKind);
 
     private async Task UsingAuthenticatedImapAsync(
         AccountImapEndpoint endpoint,

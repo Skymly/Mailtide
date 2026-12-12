@@ -49,23 +49,32 @@ internal sealed class CoreAppFixture : IDisposable
 
 internal sealed class FakeSecureStorage : ISecureStorage
 {
-    private readonly Dictionary<string, string> _secrets = new(StringComparer.Ordinal);
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, string> _secrets = new(StringComparer.Ordinal);
 
     public Task StoreSecretAsync(string key, string secret, CancellationToken cancellationToken = default)
     {
         _secrets[key] = secret;
+        OnStored?.Invoke();
         return Task.CompletedTask;
     }
 
-    public Task<string?> RetrieveSecretAsync(string key, CancellationToken cancellationToken = default)
+    public Action? OnStored { get; set; }
+    public int StoredCount => _secrets.Count;
+    public TaskCompletionSource? RetrievalStarted { get; set; }
+    public TaskCompletionSource? AllowRetrieval { get; set; }
+
+    public async Task<string?> RetrieveSecretAsync(string key, CancellationToken cancellationToken = default)
     {
+        RetrievalStarted?.TrySetResult();
+        if (AllowRetrieval is { } release)
+            await release.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
         _secrets.TryGetValue(key, out var secret);
-        return Task.FromResult<string?>(secret);
+        return secret;
     }
 
     public Task DeleteSecretAsync(string key, CancellationToken cancellationToken = default)
     {
-        _secrets.Remove(key);
+        _secrets.TryRemove(key, out _);
         return Task.CompletedTask;
     }
 }
@@ -154,6 +163,12 @@ internal sealed class FakeOAuthClient : IOAuthClient
 
 internal sealed class FakeImapClientFactory : IImapClientFactory
 {
+    public Dictionary<string, FakeImapClientFactory> Servers { get; } = [];
+    public TaskCompletionSource? IdleStopped { get; set; }
+    public bool TimeoutNextIdle { get; set; }
+    public TaskCompletionSource? IdleStarted { get; set; }
+    public TaskCompletionSource? ConnectStarted { get; set; }
+
     private readonly List<RemoteMailbox> _mailboxes = [];
     private readonly Dictionary<string, List<RemoteMessage>> _messagesByPath =
         new(StringComparer.Ordinal);
@@ -167,6 +182,12 @@ internal sealed class FakeImapClientFactory : IImapClientFactory
     private int _activeConnects;
 
     public int MaxActiveConnects { get; private set; }
+    public TaskCompletionSource? MoveStarted { get; set; }
+    public TaskCompletionSource? ResumeMove { get; set; }
+    public TaskCompletionSource? SeenStarted { get; set; }
+    public TaskCompletionSource? ReleaseSeen { get; set; }
+    public Exception? StoreError { get; set; }
+
     public string? LastSetSeenMailboxPath { get; private set; }
 
     public string? LastSetSeenRemoteId { get; private set; }
@@ -211,6 +232,8 @@ internal sealed class FakeImapClientFactory : IImapClientFactory
 
 
 
+    public List<string> RequestedRemoteIds { get; } = [];
+
     public List<string> FetchedRemoteIds { get; } = [];
 
     private TaskCompletionSource _mailboxChange =
@@ -228,14 +251,22 @@ internal sealed class FakeImapClientFactory : IImapClientFactory
 
     internal async Task WaitForMailboxChangeAsync(CancellationToken cancellationToken)
     {
+        if (TimeoutNextIdle)
+        {
+            TimeoutNextIdle = false;
+            throw new TaskCanceledException("Injected IMAP idle timeout.");
+        }
+        var change = _mailboxChange.Task;
         IdleWaiters++;
+        IdleStarted?.TrySetResult();
         try
         {
-            await _mailboxChange.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+            await change.WaitAsync(cancellationToken).ConfigureAwait(false);
         }
         finally
         {
             IdleWaiters--;
+            IdleStopped?.TrySetResult();
         }
     }
 
@@ -263,7 +294,7 @@ internal sealed class FakeImapClientFactory : IImapClientFactory
 
     private sealed class FakeImapClient : IImapClient
     {
-        private readonly FakeImapClientFactory _factory;
+        private FakeImapClientFactory _factory;
         private bool _authenticated;
 
         public FakeImapClient(FakeImapClientFactory factory)
@@ -279,6 +310,10 @@ internal sealed class FakeImapClientFactory : IImapClientFactory
             }
         }
 
+        public Task ConnectWithOAuthAsync(string host, int port, string username, string accessToken,
+            CancellationToken cancellationToken = default) =>
+            ConnectAndAuthenticateAsync(host, port, username, accessToken, cancellationToken);
+
         public async Task ConnectAndAuthenticateAsync(
             string host,
             int port,
@@ -286,6 +321,9 @@ internal sealed class FakeImapClientFactory : IImapClientFactory
             string password,
             CancellationToken cancellationToken = default)
         {
+            if (_factory.Servers.TryGetValue(username, out var server))
+                _factory = server;
+            _factory.ConnectStarted?.TrySetResult();
             var active = Interlocked.Increment(ref _factory._activeConnects);
             if (active > _factory.MaxActiveConnects)
             {
@@ -365,6 +403,7 @@ internal sealed class FakeImapClientFactory : IImapClientFactory
                 messages = [];
             }
 
+            _factory.RequestedRemoteIds.AddRange(remoteIds);
             var wanted = remoteIds.ToHashSet(StringComparer.Ordinal);
             var fetched = messages.Where(m => wanted.Contains(m.RemoteId)).ToList();
             _factory.FetchedRemoteIds.AddRange(fetched.Select(m => m.RemoteId));
@@ -381,7 +420,7 @@ internal sealed class FakeImapClientFactory : IImapClientFactory
             return _factory.WaitForMailboxChangeAsync(cancellationToken);
         }
 
-        public Task SetSeenAsync(
+        public async Task SetSeenAsync(
             string mailboxPath,
             string remoteId,
             CancellationToken cancellationToken = default)
@@ -390,7 +429,18 @@ internal sealed class FakeImapClientFactory : IImapClientFactory
             ThrowIfFailed();
             _factory.LastSetSeenMailboxPath = mailboxPath;
             _factory.LastSetSeenRemoteId = remoteId;
-            return Task.CompletedTask;
+            _factory.SeenStarted?.TrySetResult();
+            if (_factory.ReleaseSeen is { } release)
+                await release.Task.WaitAsync(cancellationToken);
+            SetRead(mailboxPath, remoteId, true);
+        }
+
+        private void SetRead(string path, string uid, bool value)
+        {
+            if (_factory.StoreError is { } error) throw error;
+            if (_factory._messagesByPath.TryGetValue(path, out var messages))
+                _factory._messagesByPath[path] = messages
+                    .Select(m => m.RemoteId == uid ? m with { IsRead = value } : m).ToList();
         }
 
         public Task SetUnseenAsync(
@@ -402,6 +452,7 @@ internal sealed class FakeImapClientFactory : IImapClientFactory
             ThrowIfFailed();
             _factory.LastSetUnseenMailboxPath = mailboxPath;
             _factory.LastSetUnseenRemoteId = remoteId;
+            SetRead(mailboxPath, remoteId, false);
             return Task.CompletedTask;
         }
 
@@ -426,7 +477,17 @@ internal sealed class FakeImapClientFactory : IImapClientFactory
             return Task.CompletedTask;
         }
 
-        public Task<string?> MoveAsync(
+        public async Task<string?> MoveAsync(
+            string sourceMailboxPath, string destinationMailboxPath, string remoteId,
+            CancellationToken cancellationToken = default)
+        {
+            _factory.MoveStarted?.TrySetResult();
+            if (_factory.ResumeMove is { } pending)
+                await pending.Task.WaitAsync(cancellationToken);
+            return await MoveCoreAsync(sourceMailboxPath, destinationMailboxPath, remoteId, cancellationToken);
+        }
+
+        private Task<string?> MoveCoreAsync(
             string sourceMailboxPath,
             string destinationMailboxPath,
             string remoteId,
@@ -619,6 +680,8 @@ internal sealed class FakeSmtpClientFactory : ISmtpClientFactory
 
     public Exception? FailWith { get; set; }
 
+    public TaskCompletionSource? SubmitStarted { get; set; }
+
     public TaskCompletionSource? BlockSubmitUntil { get; set; }
 
     public IReadOnlyList<OutboundMessage> Submitted => _submitted;
@@ -634,6 +697,10 @@ internal sealed class FakeSmtpClientFactory : ISmtpClientFactory
         {
             _factory = factory;
         }
+
+        public Task ConnectWithOAuthAsync(string host, int port, string username, string accessToken,
+            CancellationToken cancellationToken = default) =>
+            ConnectAndAuthenticateAsync(host, port, username, accessToken, cancellationToken);
 
         public Task ConnectAndAuthenticateAsync(
             string host,
@@ -659,6 +726,7 @@ internal sealed class FakeSmtpClientFactory : ISmtpClientFactory
         {
             EnsureAuthenticated();
 
+            _factory.SubmitStarted?.TrySetResult();
             if (_factory.BlockSubmitUntil is not null)
             {
                 await _factory.BlockSubmitUntil.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
