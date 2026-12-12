@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Security.Cryptography;
 using Mailtide.Core.Auth;
 using Mailtide.Core.Imap;
 using Mailtide.Core.Security;
@@ -925,7 +926,7 @@ public sealed partial class MailtideApp : IAsyncDisposable
             var parts = new List<(string ContentId, string ContentType, byte[] Content)>();
             foreach (var record in records)
             {
-                var blobPath = Path.Combine(_appDataDirectory, record.BlobRelativePath);
+                var blobPath = StoredBlobPath(accountId, record.BlobRelativePath);
                 if (!File.Exists(blobPath) || string.IsNullOrWhiteSpace(record.ContentId))
                 {
                     continue;
@@ -1054,7 +1055,7 @@ public sealed partial class MailtideApp : IAsyncDisposable
                 return null;
             }
 
-            var blobPath = Path.Combine(_appDataDirectory, record.BlobRelativePath);
+            var blobPath = StoredBlobPath(accountId, record.BlobRelativePath);
             if (!File.Exists(blobPath))
             {
                 return null;
@@ -1129,6 +1130,8 @@ public sealed partial class MailtideApp : IAsyncDisposable
         }
     }
 
+    private readonly Dictionary<Guid, int> _pendingDraftAttachments = [];
+
     public async Task<DraftAttachmentInfo> AddDraftAttachmentAsync(
         Guid accountId,
         Guid draftId,
@@ -1154,9 +1157,20 @@ public sealed partial class MailtideApp : IAsyncDisposable
                 throw new InvalidOperationException($"Draft '{draftId}' was not found.");
             }
 
-            var attachmentId = Guid.NewGuid();
-            var blobRelativePath = BlobRelativePath(accountId, attachmentId);
-            var blobPath = Path.Combine(_appDataDirectory, blobRelativePath);
+            _pendingDraftAttachments[draftId] = _pendingDraftAttachments.GetValueOrDefault(draftId) + 1;
+        }
+        finally
+        {
+            _dbGate.Release();
+        }
+
+        var attachmentId = Guid.NewGuid();
+        var blobRelativePath = BlobRelativePath(accountId, attachmentId);
+        var blobPath = Path.Combine(_appDataDirectory, blobRelativePath);
+        var saved = false;
+        try
+        {
+            var digest = Convert.ToHexString(SHA256.HashData(content));
             Directory.CreateDirectory(Path.GetDirectoryName(blobPath)!);
             await File.WriteAllBytesAsync(blobPath, content, cancellationToken).ConfigureAwait(false);
 
@@ -1168,14 +1182,45 @@ public sealed partial class MailtideApp : IAsyncDisposable
                 FileName = fileName,
                 ContentType = contentType,
                 BlobRelativePath = blobRelativePath,
+                ContentSha256 = digest,
             };
-            _db.DraftAttachments.Add(record);
-            await _db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+            await _dbGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                await using var tx = await _db.Database.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+                if (!await _db.Drafts.AsNoTracking().AnyAsync(d => d.AccountId == accountId && d.Id == draftId, cancellationToken)
+                    .ConfigureAwait(false))
+                    throw new InvalidOperationException("Draft no longer exists.");
+                _db.DraftAttachments.Add(record);
+                await _db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+                await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
+                saved = true;
+            }
+            catch
+            {
+                _db.Entry(record).State = EntityState.Detached;
+                throw;
+            }
+            finally
+            {
+                _dbGate.Release();
+            }
             return new DraftAttachmentInfo(record.Id, record.DraftId, record.AccountId, record.FileName, record.ContentType);
         }
         finally
         {
-            _dbGate.Release();
+            await _dbGate.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                if (--_pendingDraftAttachments[draftId] == 0)
+                    _pendingDraftAttachments.Remove(draftId);
+            }
+            finally
+            {
+                _dbGate.Release();
+            }
+            if (!saved)
+                DeleteBlobIfPresent(blobPath);
         }
     }
 
@@ -1221,7 +1266,7 @@ public sealed partial class MailtideApp : IAsyncDisposable
                 return;
             }
 
-            var blobPath = Path.Combine(_appDataDirectory, record.BlobRelativePath);
+            var blobPath = StoredBlobPath(accountId, record.BlobRelativePath);
             if (File.Exists(blobPath))
             {
                 File.Delete(blobPath);
@@ -1247,7 +1292,7 @@ public sealed partial class MailtideApp : IAsyncDisposable
             .ConfigureAwait(false);
         foreach (var attachment in attachments)
         {
-            var blobPath = Path.Combine(_appDataDirectory, attachment.BlobRelativePath);
+            var blobPath = StoredBlobPath(accountId, attachment.BlobRelativePath);
             if (File.Exists(blobPath))
             {
                 File.Delete(blobPath);
@@ -1257,404 +1302,6 @@ public sealed partial class MailtideApp : IAsyncDisposable
         _db.DraftAttachments.RemoveRange(attachments);
     }
 
-
-    public async Task<IReadOnlyList<OutboxItemInfo>> ListOutboxAsync(
-        Guid accountId,
-        CancellationToken cancellationToken = default)
-    {
-        await _dbGate.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
-        {
-            var records = await _db.OutboxItems
-                .AsNoTracking()
-                .Where(o => o.AccountId == accountId)
-                .ToListAsync(cancellationToken)
-                .ConfigureAwait(false);
-
-            return records
-                .OrderByDescending(o => o.UpdatedAt)
-                .ThenBy(o => o.Subject)
-                .Select(ToOutboxItemInfo)
-                .ToList();
-        }
-        finally
-        {
-            _dbGate.Release();
-        }
-    }
-
-    public async Task SendNowAsync(Guid accountId, CancellationToken cancellationToken = default)
-    {
-        var workGate = AccountWorkGate(accountId);
-        await workGate.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
-        {
-        AccountInfo account;
-        string credentialHandle;
-        CredentialKind credentialKind;
-        OAuthTokenMetadata? oauthMetadata = null;
-        string? secret;
-        List<Guid> itemIds;
-
-        await _dbGate.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
-        {
-            var accountRecord = await _db.Accounts
-                .AsNoTracking()
-                .SingleOrDefaultAsync(a => a.Id == accountId, cancellationToken)
-                .ConfigureAwait(false);
-
-            if (accountRecord is null)
-            {
-                throw new InvalidOperationException($"Account '{accountId}' was not found.");
-            }
-
-            account = ToInfo(accountRecord);
-            credentialHandle = accountRecord.CredentialHandle;
-            credentialKind = accountRecord.CredentialKind;
-            if (accountRecord.CredentialKind == CredentialKind.OAuth)
-            {
-                oauthMetadata = RequireOAuthMetadata(accountRecord);
-            }
-
-            var items = await _db.OutboxItems
-                .Where(o => o.AccountId == accountId && o.State == OutboxItemState.Queued)
-                .ToListAsync(cancellationToken)
-                .ConfigureAwait(false);
-
-            items = items
-                .OrderBy(o => o.UpdatedAt)
-                .ToList();
-
-            if (items.Count == 0)
-            {
-                return;
-            }
-
-            secret = await _auth
-                .RetrieveCredentialSecretAsync(account.CredentialHandle, cancellationToken)
-                .ConfigureAwait(false);
-
-            if (secret is null)
-            {
-                var now = DateTimeOffset.UtcNow;
-                foreach (var item in items)
-                {
-                    item.State = OutboxItemState.Failed;
-                    item.ErrorMessage = AuthenticationFailedMessage;
-                    item.AttemptsJson = OutboxAttemptLog.Append(
-                        item.AttemptsJson,
-                        new OutboxAttemptInfo(now, OutboxAttemptKind.Failed, AuthenticationFailedMessage));
-                    item.UpdatedAt = now;
-                }
-
-                await _db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
-                return;
-            }
-
-            itemIds = items.Select(i => i.Id).ToList();
-        }
-        finally
-        {
-            _dbGate.Release();
-        }
-
-        string? protocolSecret;
-        try
-        {
-            protocolSecret = await ResolveProtocolSecretAsync(
-                    credentialKind,
-                    oauthMetadata,
-                    secret!,
-                    credentialHandle,
-                    invalidateOnAuthFailure: true,
-                    cancellationToken)
-                .ConfigureAwait(false);
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException)
-        {
-            await FailQueuedOutboxItemsAsync(accountId, itemIds, MapSendFailure(ex), cancellationToken)
-                .ConfigureAwait(false);
-            return;
-        }
-
-        if (protocolSecret is null)
-        {
-            await FailQueuedOutboxItemsAsync(
-                    accountId,
-                    itemIds,
-                    AuthenticationFailedMessage,
-                    cancellationToken)
-                .ConfigureAwait(false);
-            return;
-        }
-
-        ISmtpClient? client = null;
-        try
-        {
-            client = _smtpClientFactory.Create();
-            await client
-                .ConnectAndAuthenticateAsync(
-                    account.SmtpHost,
-                    account.SmtpPort,
-                    account.EmailAddress,
-                    protocolSecret,
-                    cancellationToken)
-                .ConfigureAwait(false);
-
-            foreach (var itemId in itemIds)
-            {
-                OutboundMessage? outbound = null;
-
-                await _dbGate.WaitAsync(cancellationToken).ConfigureAwait(false);
-                try
-                {
-                    var item = await _db.OutboxItems
-                        .SingleOrDefaultAsync(
-                            o => o.AccountId == accountId && o.Id == itemId,
-                            cancellationToken)
-                        .ConfigureAwait(false);
-
-                    if (item is null || item.State != OutboxItemState.Queued)
-                    {
-                        continue;
-                    }
-
-                    item.State = OutboxItemState.Sending;
-                    item.ErrorMessage = null;
-                    item.AttemptsJson = OutboxAttemptLog.Append(
-                        item.AttemptsJson,
-                        new OutboxAttemptInfo(DateTimeOffset.UtcNow, OutboxAttemptKind.Attempted, null));
-                    item.UpdatedAt = DateTimeOffset.UtcNow;
-                    await _db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
-
-                    var outboxAttachments = await _db.OutboxAttachments
-                        .AsNoTracking()
-                        .Where(a => a.AccountId == accountId && a.OutboxItemId == item.Id)
-                        .ToListAsync(cancellationToken)
-                        .ConfigureAwait(false);
-                    var outboundAttachments = new List<OutboundAttachment>();
-                    foreach (var attachment in outboxAttachments)
-                    {
-                        var blobPath = Path.Combine(_appDataDirectory, attachment.BlobRelativePath);
-                        if (!File.Exists(blobPath))
-                        {
-                            continue;
-                        }
-
-                        outboundAttachments.Add(new OutboundAttachment(
-                            attachment.FileName,
-                            attachment.ContentType,
-                            await File.ReadAllBytesAsync(blobPath, cancellationToken).ConfigureAwait(false)));
-                    }
-
-                    outbound = new OutboundMessage(
-                        account.EmailAddress,
-                        PackedStringList.Decode(item.ToAddresses),
-                        item.Subject,
-                        item.BodyText)
-                    {
-                        CcAddresses = PackedStringList.Decode(item.CcAddresses),
-                        BccAddresses = PackedStringList.Decode(item.BccAddresses),
-                        InReplyTo = item.InReplyTo,
-                        References = PackedStringList.Decode(item.ReferencesJson),
-                        Attachments = outboundAttachments,
-                        BodyHtml = item.BodyHtml,
-                    };
-                }
-                finally
-                {
-                    _dbGate.Release();
-                }
-
-                if (outbound is null)
-                {
-                    continue;
-                }
-
-                try
-                {
-                    await client.SubmitAsync(outbound, cancellationToken).ConfigureAwait(false);
-                }
-                catch (OperationCanceledException)
-                {
-                    await RequeueSendingOutboxItemAsync(accountId, itemId, CancellationToken.None)
-                        .ConfigureAwait(false);
-                    throw;
-                }
-                catch (Exception ex)
-                {
-                    await MarkOutboxItemFailedAsync(
-                            accountId,
-                            itemId,
-                            MapSendFailure(ex),
-                            cancellationToken)
-                        .ConfigureAwait(false);
-                    continue;
-                }
-
-                // SMTP accepted — clear the row with CancellationToken.None so cancel/DB
-                // errors here cannot requeue or Fail the item (duplicate send).
-                try
-                {
-                    await _dbGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
-                    try
-                    {
-                        var item = await _db.OutboxItems
-                            .SingleOrDefaultAsync(
-                                o => o.AccountId == accountId && o.Id == itemId,
-                                CancellationToken.None)
-                            .ConfigureAwait(false);
-
-                        if (item is not null)
-                        {
-                            var blobs = await DetachOutboxAttachmentsLockedAsync(
-                                    accountId,
-                                    item.Id,
-                                    CancellationToken.None)
-                                .ConfigureAwait(false);
-                            _db.OutboxItems.Remove(item);
-                            await _db.SaveChangesAsync(CancellationToken.None).ConfigureAwait(false);
-                            TryDeleteFiles(blobs);
-                        }
-                    }
-                    finally
-                    {
-                        _dbGate.Release();
-                    }
-                }
-                catch
-                {
-                    // Best-effort cleanup; Leaving Sending is safer than Queued/Failed.
-                }
-            }
-        }
-        catch (OperationCanceledException)
-        {
-            throw;
-        }
-        catch (Exception ex)
-        {
-            // Connect (or pre-submit) failure: only Queued items. Do not Fail Sending —
-            // that state may mean SMTP already accepted and local cleanup lagged.
-            var message = MapSendFailure(ex);
-            foreach (var itemId in itemIds)
-            {
-                await MarkQueuedOutboxItemFailedAsync(accountId, itemId, message, cancellationToken)
-                    .ConfigureAwait(false);
-            }
-        }
-        finally
-        {
-            if (client is not null)
-            {
-                await client.DisposeAsync().ConfigureAwait(false);
-            }
-        }
-        }
-        finally
-        {
-            workGate.Release();
-        }
-    }
-
-    public async Task RetryOutboxItemAsync(
-        Guid accountId,
-        Guid outboxItemId,
-        CancellationToken cancellationToken = default)
-    {
-        await _dbGate.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
-        {
-            var item = await _db.OutboxItems
-                .SingleOrDefaultAsync(
-                    o => o.AccountId == accountId && o.Id == outboxItemId,
-                    cancellationToken)
-                .ConfigureAwait(false);
-
-            if (item is null)
-            {
-                throw new InvalidOperationException($"Outbox item '{outboxItemId}' was not found.");
-            }
-
-            if (item.State != OutboxItemState.Failed)
-            {
-                throw new InvalidOperationException(
-                    $"Outbox item '{outboxItemId}' cannot be retried from state '{item.State}'.");
-            }
-
-            item.State = OutboxItemState.Queued;
-            item.ErrorMessage = null;
-            item.AttemptsJson = OutboxAttemptLog.Append(
-                item.AttemptsJson,
-                new OutboxAttemptInfo(DateTimeOffset.UtcNow, OutboxAttemptKind.Requeued, null));
-            item.UpdatedAt = DateTimeOffset.UtcNow;
-            await _db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
-        }
-        finally
-        {
-            _dbGate.Release();
-        }
-    }
-
-    public async Task<int> RetryFailedOutboxAsync(
-        Guid accountId,
-        CancellationToken cancellationToken = default)
-    {
-        await _dbGate.WaitAsync(cancellationToken).ConfigureAwait(false);
-        List<Guid> ids;
-        try
-        {
-            ids = await _db.OutboxItems
-                .AsNoTracking()
-                .Where(item => item.AccountId == accountId && item.State == OutboxItemState.Failed)
-                .Select(item => item.Id)
-                .ToListAsync(cancellationToken)
-                .ConfigureAwait(false);
-        }
-        finally
-        {
-            _dbGate.Release();
-        }
-
-        foreach (var id in ids)
-        {
-            await RetryOutboxItemAsync(accountId, id, cancellationToken).ConfigureAwait(false);
-        }
-
-        return ids.Count;
-    }
-
-    public async Task DiscardOutboxItemAsync(
-        Guid accountId,
-        Guid outboxItemId,
-        CancellationToken cancellationToken = default)
-    {
-        await _dbGate.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
-        {
-            var item = await _db.OutboxItems
-                .SingleOrDefaultAsync(
-                    o => o.AccountId == accountId && o.Id == outboxItemId,
-                    cancellationToken)
-                .ConfigureAwait(false);
-
-            if (item is null)
-            {
-                return;
-            }
-
-            var blobs = await DetachOutboxAttachmentsLockedAsync(accountId, item.Id, cancellationToken)
-                .ConfigureAwait(false);
-            _db.OutboxItems.Remove(item);
-            await _db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
-            TryDeleteFiles(blobs);
-        }
-        finally
-        {
-            _dbGate.Release();
-        }
-    }
 
     public ValueTask DisposeAsync()
     {
@@ -1683,113 +1330,6 @@ public sealed partial class MailtideApp : IAsyncDisposable
             _dbGate.Release();
             _dbGate.Dispose();
             _shutdown.Dispose();
-        }
-    }
-
-    private async Task<List<string>> DetachOutboxAttachmentsLockedAsync(
-        Guid accountId,
-        Guid outboxItemId,
-        CancellationToken cancellationToken)
-    {
-        var attachments = await _db.OutboxAttachments
-            .Where(a => a.AccountId == accountId && a.OutboxItemId == outboxItemId)
-            .ToListAsync(cancellationToken)
-            .ConfigureAwait(false);
-        var blobs = attachments
-            .Select(attachment => Path.Combine(_appDataDirectory, attachment.BlobRelativePath))
-            .ToList();
-        _db.OutboxAttachments.RemoveRange(attachments);
-        return blobs;
-    }
-
-    private static void TryDeleteFiles(IEnumerable<string> paths)
-    {
-        foreach (var path in paths)
-        {
-            try
-            {
-                if (File.Exists(path))
-                {
-                    File.Delete(path);
-                }
-            }
-            catch (IOException)
-            {
-            }
-            catch (UnauthorizedAccessException)
-            {
-            }
-        }
-    }
-
-    private async Task FailQueuedOutboxItemsAsync(
-        Guid accountId,
-        IReadOnlyList<Guid> itemIds,
-        string errorMessage,
-        CancellationToken cancellationToken)
-    {
-        await _dbGate.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
-        {
-            await _outbox.FailQueuedAsync(accountId, itemIds, errorMessage, cancellationToken)
-                .ConfigureAwait(false);
-        }
-        finally
-        {
-            _dbGate.Release();
-        }
-    }
-
-    private async Task RequeueSendingOutboxItemAsync(
-        Guid accountId,
-        Guid outboxItemId,
-        CancellationToken cancellationToken)
-    {
-        await _dbGate.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
-        {
-            await _outbox.RequeueSendingAsync(accountId, outboxItemId, cancellationToken)
-                .ConfigureAwait(false);
-        }
-        finally
-        {
-            _dbGate.Release();
-        }
-    }
-
-    private async Task MarkQueuedOutboxItemFailedAsync(
-        Guid accountId,
-        Guid outboxItemId,
-        string errorMessage,
-        CancellationToken cancellationToken)
-    {
-        await _dbGate.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
-        {
-            await _outbox.MarkQueuedFailedAsync(accountId, outboxItemId, errorMessage, cancellationToken)
-                .ConfigureAwait(false);
-        }
-        finally
-        {
-            _dbGate.Release();
-        }
-    }
-
-    private async Task MarkOutboxItemFailedAsync(
-        Guid accountId,
-        Guid outboxItemId,
-        string errorMessage,
-        CancellationToken cancellationToken)
-    {
-        await _dbGate.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
-        {
-            await _outbox.MarkFailedAsync(accountId, outboxItemId, errorMessage, cancellationToken)
-                .ConfigureAwait(false);
-        }
-        finally
-        {
-            _dbGate.Release();
         }
     }
 
@@ -1956,6 +1496,9 @@ public sealed partial class MailtideApp : IAsyncDisposable
             record.UpdatedAt)
         {
             ToAddresses = PackedStringList.Decode(record.ToAddresses),
+            CcAddresses = PackedStringList.Decode(record.CcAddresses),
+            BccAddresses = PackedStringList.Decode(record.BccAddresses),
+            AttachmentCount = record.AttachmentCount ?? 0,
             BodyText = record.BodyText,
             Attempts = OutboxAttemptLog.Decode(record.AttemptsJson),
         };
@@ -1979,11 +1522,11 @@ public sealed partial class MailtideApp : IAsyncDisposable
     private string AccountPartitionPath(Guid accountId) =>
         Path.Combine(_appDataDirectory, "accounts", accountId.ToString("D"));
 
-    private string BlobAreaPath(Guid accountId) =>
-        Path.Combine(AccountPartitionPath(accountId), "blobs");
-
     private static string BlobRelativePath(Guid accountId, Guid attachmentId) =>
-        Path.Combine("accounts", accountId.ToString("D"), "blobs", attachmentId.ToString("D"));
+        AttachmentBlob.RelativePath(accountId, attachmentId);
+
+    private string StoredBlobPath(Guid accountId, string relativePath) =>
+        AttachmentBlob.ResolvePath(_appDataDirectory, accountId, relativePath);
 
     public async Task<AccountInfo?> SetAccountSignatureAsync(
         Guid accountId,
