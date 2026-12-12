@@ -33,10 +33,9 @@ public sealed partial class MailtideApp : IAsyncDisposable
     private readonly object _foregroundGate = new();
     public event EventHandler<Guid>? AccountWorkCompleted;
     public event EventHandler<InboxArrival>? InboxMessageArrived;
-    private readonly HashSet<Guid> _notifiedInboxMessageIds = [];
-    private readonly object _inboxArrivalGate = new();
     private CancellationTokenSource? _foregroundCts;
     private Task? _foregroundTask;
+    private Task _stopping = Task.CompletedTask;
     private readonly CancellationTokenSource _shutdown = new();
     private Task? _disposeTask;
     public static readonly TimeSpan DefaultForegroundSyncInterval = TimeSpan.FromMinutes(5);
@@ -56,7 +55,7 @@ public sealed partial class MailtideApp : IAsyncDisposable
         _smtpClientFactory = smtpClientFactory;
         _db = db;
         _imapSessions = new ImapSessionPool(imapClientFactory);
-        _snapshotSync = new RemoteSnapshotSync(db, appDataDirectory);
+        _snapshotSync = new RemoteSnapshotSync(db, appDataDirectory, _dbGate);
         _outbox = new OutboxStateMachine(db);
     }
 
@@ -599,109 +598,126 @@ public sealed partial class MailtideApp : IAsyncDisposable
     {
         lock (_foregroundGate)
         {
-            if (_foregroundCts is not null || _disposeTask is not null)
-            {
-                return;
-            }
-
+            if (_foregroundCts is not null || _disposeTask is not null) return;
             _foregroundCts = new CancellationTokenSource();
             var cancellationToken = _foregroundCts.Token;
             var period = interval ?? DefaultForegroundSyncInterval;
-            _foregroundTask = Task.Run(
-                () => Task.WhenAll(
-                    RunForegroundSyncAsync(period, cancellationToken),
-                    RunForegroundIdleAsync(cancellationToken)),
-                CancellationToken.None);
+            var previous = _stopping;
+            _foregroundTask = Task.Run(async () =>
+            {
+                await previous.ConfigureAwait(false);
+                cancellationToken.ThrowIfCancellationRequested();
+                await RunForegroundAccountsAsync(period, cancellationToken).ConfigureAwait(false);
+            }, CancellationToken.None);
         }
     }
 
-    public async Task StopForegroundSyncAsync()
+    public Task StopForegroundSyncAsync()
     {
-        Task? running;
-        CancellationTokenSource? cts;
         lock (_foregroundGate)
         {
-            cts = _foregroundCts;
-            running = _foregroundTask;
+            if (_foregroundCts is null) return _stopping;
+            var cts = _foregroundCts;
+            var running = _foregroundTask!;
             _foregroundCts = null;
             _foregroundTask = null;
+            return _stopping = StopAsync(cts, running);
         }
 
-        if (cts is null)
+        static async Task StopAsync(CancellationTokenSource cts, Task running)
         {
-            return;
-        }
-
-        await cts.CancelAsync().ConfigureAwait(false);
-        if (running is not null)
-        {
-            try
+            using (cts)
             {
-                await running.ConfigureAwait(false);
-            }
-            catch (OperationCanceledException)
-            {
+                await cts.CancelAsync().ConfigureAwait(false);
+                try { await running.ConfigureAwait(false); }
+                catch (OperationCanceledException) when (cts.IsCancellationRequested) { }
             }
         }
-
-        cts.Dispose();
     }
 
-    private async Task RunForegroundSyncAsync(TimeSpan interval, CancellationToken cancellationToken)
+    private async Task<HashSet<Guid>> GetAccountIdsAsync(CancellationToken cancellationToken)
+    {
+        // The IDLE supervisor polls membership. Avoid a GROUP BY over the
+        // entire message cache and loading account settings on every tick.
+        await _dbGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try { return await _db.Accounts.Select(a => a.Id).ToHashSetAsync(cancellationToken).ConfigureAwait(false); }
+        finally { _dbGate.Release(); }
+    }
+
+    private async Task RunForegroundSyncAsync(Guid accountId, TimeSpan interval, CancellationToken cancellationToken)
     {
         using var timer = new PeriodicTimer(interval);
-        while (!cancellationToken.IsCancellationRequested)
+        do
         {
-            var accounts = await ListAccountsAsync(cancellationToken).ConfigureAwait(false);
-            await Task.WhenAll(
-                    accounts.Select(account => SyncAndSendAccountAsync(account.Id, cancellationToken)))
-                .ConfigureAwait(false);
-
-            if (!await timer.WaitForNextTickAsync(cancellationToken).ConfigureAwait(false))
-            {
-                break;
-            }
+            await SyncAndSendAccountAsync(accountId, cancellationToken).ConfigureAwait(false);
         }
+        while (await timer.WaitForNextTickAsync(cancellationToken).ConfigureAwait(false));
     }
 
     private async Task SyncAndSendAccountAsync(Guid accountId, CancellationToken cancellationToken)
     {
-        await SyncNowAsync(accountId, cancellationToken).ConfigureAwait(false);
-        await SendNowAsync(accountId, cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await SyncAccountAsync(accountId, manual: false, cancellationToken).ConfigureAwait(false);
+            await SendNowAsync(accountId, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+        {
+            // The account list is only a snapshot. Removal between IMAP and
+            // SMTP must not terminate periodic work for the remaining accounts.
+            if (!(await GetAccountIdsAsync(cancellationToken).ConfigureAwait(false)).Contains(accountId)) return;
+            SetStatus(accountId, MapSyncError(ex));
+        }
         AccountWorkCompleted?.Invoke(this, accountId);
     }
 
-    private async Task RunForegroundIdleAsync(CancellationToken cancellationToken)
+    private async Task RunForegroundAccountsAsync(TimeSpan interval, CancellationToken cancellationToken)
     {
-        var loops = new Dictionary<Guid, Task>();
+        var loops = new Dictionary<Guid, (CancellationTokenSource Stop, Task Running)>();
+        async Task RetireAsync(Guid id)
+        {
+            var (stop, running) = loops[id];
+            loops.Remove(id);
+            using (stop)
+            {
+                await stop.CancelAsync().ConfigureAwait(false);
+                try { await running.ConfigureAwait(false); }
+                catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+            }
+        }
+
         try
         {
             while (!cancellationToken.IsCancellationRequested)
             {
-                var accounts = await ListAccountsAsync(cancellationToken).ConfigureAwait(false);
-                foreach (var account in accounts)
+                var accounts = await GetAccountIdsAsync(cancellationToken).ConfigureAwait(false);
+                foreach (var id in loops.Keys.Where(id => !accounts.Contains(id)).ToArray())
+                    await RetireAsync(id).ConfigureAwait(false);
+                foreach (var id in accounts)
                 {
-                    if (loops.TryGetValue(account.Id, out var existing) && !existing.IsCompleted)
+                    if (loops.TryGetValue(id, out var loop))
                     {
-                        continue;
+                        if (!loop.Running.IsCompleted) continue;
+                        await RetireAsync(id).ConfigureAwait(false);
                     }
 
-                    loops[account.Id] = IdleAccountAsync(account.Id, cancellationToken);
+                    var stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                    // A new Account starts immediately, independent of the prior
+                    // tick or the time another server spends connecting.
+                    var token = stop.Token;
+                    var running = Task.WhenAll(
+                        Task.Run(() => RunForegroundSyncAsync(id, interval, token), token),
+                        Task.Run(() => IdleAccountAsync(id, token), token));
+                    loops.Add(id, (stop, running));
                 }
 
                 await Task.Delay(TimeSpan.FromMilliseconds(200), cancellationToken).ConfigureAwait(false);
             }
         }
-        catch (OperationCanceledException)
+        finally
         {
-        }
-
-        try
-        {
-            await Task.WhenAll(loops.Values).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException)
-        {
+            foreach (var id in loops.Keys.ToArray())
+                await RetireAsync(id).ConfigureAwait(false);
         }
     }
 
@@ -722,12 +738,13 @@ public sealed partial class MailtideApp : IAsyncDisposable
                 await WaitForInboxChangeAsync(accountId, inbox.Path, cancellationToken).ConfigureAwait(false);
                 await SyncAndSendAccountAsync(accountId, cancellationToken).ConfigureAwait(false);
             }
-            catch (OperationCanceledException)
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
                 throw;
             }
             catch
             {
+                // A transport timeout must not stop the IDLE loop.
                 await Task.Delay(1000, cancellationToken).ConfigureAwait(false);
             }
         }
@@ -1505,18 +1522,10 @@ public sealed partial class MailtideApp : IAsyncDisposable
 
     private void RaiseInboxArrivals(IReadOnlyList<InboxArrival> arrivals)
     {
+        // Only newly inserted rows reach this callback, after commit. The
+        // unique UID mapping survives restart and avoids a lifetime ID cache.
         foreach (var arrival in arrivals)
-        {
-            lock (_inboxArrivalGate)
-            {
-                if (!_notifiedInboxMessageIds.Add(arrival.MessageId))
-                {
-                    continue;
-                }
-            }
-
             InboxMessageArrived?.Invoke(this, arrival);
-        }
     }
 
     private string AccountPartitionPath(Guid accountId) =>

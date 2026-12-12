@@ -1,5 +1,6 @@
 using Mailtide.Core.Imap;
 using Mailtide.Core.Store;
+using Mailtide.Core.Sync;
 using Microsoft.EntityFrameworkCore;
 
 namespace Mailtide.Core;
@@ -18,6 +19,7 @@ public sealed partial class MailtideApp
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(name);
         name = name.Trim();
+        uint epoch = 0;
 
         return await WithMailboxLifecycleAsync(
                 accountId,
@@ -29,8 +31,13 @@ public sealed partial class MailtideApp
                     var (endpoint, secret) = await BindImapEndpointAsync(account, ct).ConfigureAwait(false);
                     return new MailboxLifecyclePrep(Unchanged: null, endpoint, secret);
                 },
-                (client, ct) => client.CreateMailboxAsync(name, ct),
-                async (path, ct) =>
+                async (client, ct) =>
+                {
+                    var path = await client.CreateMailboxAsync(name, ct).ConfigureAwait(false);
+                    epoch = (await client.RequireMailboxIdentityAsync(path, null, ct).ConfigureAwait(false)).UidValidity;
+                    return path;
+                },
+                async (path, _, ct) =>
                 {
                     var record = new MailboxRecord
                     {
@@ -39,6 +46,7 @@ public sealed partial class MailtideApp
                         Name = name,
                         Path = path,
                         Role = null,
+                        UidValidity = epoch,
                     };
                     _db.Mailboxes.Add(record);
                     await _db.SaveChangesAsync(ct).ConfigureAwait(false);
@@ -56,7 +64,7 @@ public sealed partial class MailtideApp
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(newName);
         newName = newName.Trim();
-        var oldPath = string.Empty;
+        MailboxRecord previous = null!;
 
         return await WithMailboxLifecycleAsync(
                 accountId,
@@ -72,12 +80,17 @@ public sealed partial class MailtideApp
                     await EnsureMailboxNameAvailableAsync(accountId, newName, mailboxId, ct)
                         .ConfigureAwait(false);
                     var (endpoint, secret) = await BindImapEndpointAsync(account, ct).ConfigureAwait(false);
-                    oldPath = mailbox.Path;
+                    previous = mailbox;
                     return new MailboxLifecyclePrep(Unchanged: null, endpoint, secret);
                 },
-                (client, ct) => client.RenameMailboxAsync(oldPath, newName, ct),
-                async (path, ct) =>
+                async (client, ct) =>
                 {
+                    await client.RequireMailboxIdentityAsync(previous.Path, previous.UidValidity, ct).ConfigureAwait(false);
+                    return await client.RenameMailboxAsync(previous.Path, newName, ct).ConfigureAwait(false);
+                },
+                async (path, _, ct) =>
+                {
+                    await RequireCurrentMailboxAsync(previous, ct).ConfigureAwait(false);
                     var record = await _db.Mailboxes
                         .SingleAsync(m => m.Id == mailboxId, ct)
                         .ConfigureAwait(false);
@@ -95,7 +108,7 @@ public sealed partial class MailtideApp
         Guid mailboxId,
         CancellationToken cancellationToken = default)
     {
-        var mailboxPath = string.Empty;
+        MailboxRecord previous = null!;
         await WithMailboxLifecycleAsync(
                 accountId,
                 async ct =>
@@ -113,42 +126,26 @@ public sealed partial class MailtideApp
                     }
 
                     var (endpoint, secret) = await BindImapEndpointAsync(account, ct).ConfigureAwait(false);
-                    mailboxPath = mailbox.Path;
+                    previous = mailbox;
                     return new MailboxLifecyclePrep(Unchanged: null, endpoint, secret);
                 },
                 async (client, ct) =>
                 {
-                    await client.DeleteMailboxAsync(mailboxPath, ct).ConfigureAwait(false);
-                    return mailboxPath;
+                    var current = await client.RequireMailboxIdentityAsync(previous.Path, previous.UidValidity, ct)
+                        .ConfigureAwait(false);
+                    if (current.Role != previous.Role)
+                        throw new ImapProtocolException("Mailbox role changed. Sync before retrying.");
+                    await client.DeleteMailboxAsync(previous.Path, ct).ConfigureAwait(false);
+                    return previous.Path;
                 },
-                async (_, ct) =>
+                async (_, journal, ct) =>
                 {
-                    var messages = await _db.Messages
-                        .Where(m => m.AccountId == accountId && m.MailboxId == mailboxId)
-                        .ToListAsync(ct)
-                        .ConfigureAwait(false);
-                    var messageIds = messages.Select(m => m.Id).ToList();
-                    var attachments = await _db.Attachments
-                        .Where(a => a.AccountId == accountId && messageIds.Contains(a.MessageId))
-                        .ToListAsync(ct)
-                        .ConfigureAwait(false);
-                    foreach (var attachment in attachments)
-                    {
-                        var blobPath = Path.Combine(_appDataDirectory, attachment.BlobRelativePath);
-                        if (File.Exists(blobPath))
-                        {
-                            File.Delete(blobPath);
-                        }
-                    }
-
-                    _db.Attachments.RemoveRange(attachments);
-                    _db.Messages.RemoveRange(messages);
-                    var record = await _db.Mailboxes
-                        .SingleAsync(m => m.Id == mailboxId, ct)
-                        .ConfigureAwait(false);
-                    _db.Mailboxes.Remove(record);
-                    await _db.SaveChangesAsync(ct).ConfigureAwait(false);
-                    return ToMailboxInfo(record);
+                    await RequireCurrentMailboxAsync(previous, ct).ConfigureAwait(false);
+                    var messages = _db.Messages.Where(m => m.AccountId == accountId && m.MailboxId == mailboxId);
+                    await _snapshotSync.DeleteAsync(accountId, messages, journal, ct).ConfigureAwait(false);
+                    await _db.Mailboxes.Where(m => m.AccountId == accountId && m.Id == mailboxId)
+                        .ExecuteDeleteAsync(ct).ConfigureAwait(false);
+                    return ToMailboxInfo(previous);
                 },
                 cancellationToken)
             .ConfigureAwait(false);
@@ -158,13 +155,16 @@ public sealed partial class MailtideApp
         Guid accountId,
         Func<CancellationToken, Task<MailboxLifecyclePrep>> prepare,
         Func<IImapClient, CancellationToken, Task<string>> applyRemote,
-        Func<string, CancellationToken, Task<MailboxInfo>> commitLocal,
+        Func<string, SyncBlobJournal, CancellationToken, Task<MailboxInfo>> commitLocal,
         CancellationToken cancellationToken)
     {
         var workGate = AccountWorkGate(accountId);
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(_shutdown.Token, cancellationToken);
+        cancellationToken = lifetime.Token;
         await workGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            using var lease = AcquireImapLease(accountId);
             MailboxLifecyclePrep prep;
             await _dbGate.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
@@ -192,20 +192,28 @@ public sealed partial class MailtideApp
                     cancellationToken)
                 .ConfigureAwait(false);
 
-            await _dbGate.WaitAsync(cancellationToken).ConfigureAwait(false);
-            try
+            // Acknowledged remote mutations must finish their local commit even if
+            // the caller cancels while waiting for the shared SQLite writer.
+            MailboxInfo? result = null;
+            await _snapshotSync.CommitAsync(accountId, new(_appDataDirectory, accountId), async journal =>
             {
-                return await commitLocal(remotePath, cancellationToken).ConfigureAwait(false);
-            }
-            finally
-            {
-                _dbGate.Release();
-            }
+                result = await commitLocal(remotePath, journal, CancellationToken.None).ConfigureAwait(false);
+            }, CancellationToken.None).ConfigureAwait(false);
+            return result!;
         }
         finally
         {
             workGate.Release();
         }
+    }
+
+    // Called inside the writer transaction after the network round trip.
+    private async Task RequireCurrentMailboxAsync(MailboxRecord previous, CancellationToken ct)
+    {
+        if (!await _db.Mailboxes.AnyAsync(b => b.Id == previous.Id && b.AccountId == previous.AccountId
+                && b.Path == previous.Path && b.UidValidity == previous.UidValidity && b.Role == previous.Role, ct)
+            .ConfigureAwait(false))
+            throw new InvalidOperationException("Mailbox changed during the operation. Sync before retrying.");
     }
 
     private async Task EnsureMailboxNameAvailableAsync(

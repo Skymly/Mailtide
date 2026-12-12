@@ -47,7 +47,11 @@ public sealed partial class MailtideApp
                         cancellationToken)
                     .ConfigureAwait(false);
             }
-            catch (OperationCanceledException)
+            catch (RemoteSnapshotSync.AccountRemovedException)
+            {
+                lock (_statusGate) _accountStatuses.Remove(accountId);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
                 await ClearTrackerAsync(CancellationToken.None).ConfigureAwait(false);
                 SetStatus(accountId, AccountStatus.Idle());
@@ -102,55 +106,14 @@ public sealed partial class MailtideApp
             .ConfigureAwait(false);
     }
 
-    private async Task ApplyRemoteSnapshotAsync(
-        Guid accountId,
-        IImapClient client,
-        CancellationToken cancellationToken)
+    public event EventHandler<MailboxProgress>? SyncProgress;
+
+    private async Task ApplyRemoteSnapshotAsync(Guid accountId, IImapClient client, CancellationToken cancellationToken)
     {
-        IReadOnlyDictionary<string, KnownRemoteMailbox> known;
-        await _dbGate.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
-        {
-            known = await _snapshotSync.LoadKnownAsync(accountId, cancellationToken)
-                .ConfigureAwait(false);
-        }
-        finally
-        {
-            _dbGate.Release();
-        }
-
-        var snapshot = await RemoteSnapshotSync.FetchAsync(client, known, cancellationToken)
-            .ConfigureAwait(false);
-
-        IReadOnlyList<InboxArrival> arrivals = [];
-        await _dbGate.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
-        {
-            // Account may have been removed while IMAP ran outside _dbGate.
-            var stillPresent = await _db.Accounts
-                .AsNoTracking()
-                .AnyAsync(a => a.Id == accountId, cancellationToken)
-                .ConfigureAwait(false);
-
-            if (!stillPresent)
-            {
-                lock (_statusGate)
-                {
-                    _accountStatuses.Remove(accountId);
-                }
-
-                return;
-            }
-
-            arrivals = await _snapshotSync.PersistAsync(accountId, snapshot, cancellationToken)
-                .ConfigureAwait(false);
-            SetStatus(accountId, AccountStatus.Idle());
-        }
-        finally
-        {
-            _dbGate.Release();
-        }
-
-        RaiseInboxArrivals(arrivals);
+        await _snapshotSync.RunAsync(accountId, client, RaiseInboxArrivals,
+            progress => SyncProgress?.Invoke(this, progress), cancellationToken).ConfigureAwait(false);
+        SetStatus(accountId, AccountStatus.Idle());
     }
 }
+
+public sealed record MailboxProgress(Guid AccountId, Guid MailboxId, int Processed, bool Complete);
