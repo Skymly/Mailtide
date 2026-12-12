@@ -40,6 +40,8 @@ public sealed class SearchNavigationTests
             await shell.ToggleFlagAsync(id);
         }
         Assert.IsEmpty(await app.SearchUnifiedInboxAsync(query));
+        if (shell.BeginBatch()) shell.SelectBatchThreads([id]);
+        Assert.AreEqual(0, shell.BatchMessageCount);
         Assert.IsEmpty(shell.Threads);
         Assert.IsEmpty(shell.Messages);
         Assert.AreEqual(query, shell.SearchQuery);
@@ -160,6 +162,7 @@ public sealed class SearchNavigationTests
                 await ShellHost.WaitForRowsAsync(list, () => window.KeyTextInput("no-local-match"));
                 Assert.IsEmpty(list.Items);
                 Assert.IsTrue(view.FindControl<TextBlock>("EmptyListText")!.IsEffectivelyVisible);
+                Assert.IsFalse(view.FindControl<Button>("BatchModeButton")!.IsEffectivelyVisible);
             }
             finally
             {
@@ -312,6 +315,7 @@ public sealed class SearchNavigationTests
         await shell.SearchAsync("is:starred");
         await RaceAsync(() => shell.ToggleFlagAsync(selected), "is:starred");
         Assert.IsEmpty(shell.Threads);
+        Assert.IsFalse(shell.BeginBatch());
         await RaceAsync(() => shell.ShowOutboxAsync(second));
         Assert.IsTrue(shell.ShowingOutbox);
         Assert.IsEmpty(shell.Threads);

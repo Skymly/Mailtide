@@ -248,6 +248,7 @@ public partial class MailShellView : UserControl
 
         if (ThreadsList is not null)
         {
+            ThreadsList.AddHandler(PointerPressedEvent, OnBatchPointerPressed, RoutingStrategies.Tunnel);
             ThreadsList.AddHandler(PointerPressedEvent, OnThreadListPointerPressed);
             ThreadsList.AddHandler(PointerMovedEvent, OnThreadListPointerMoved);
             ThreadsList.AddHandler(PointerReleasedEvent, OnThreadListPointerReleased);
@@ -1464,6 +1465,12 @@ public partial class MailShellView : UserControl
 
     private void OnThreadMenuOpening(object? sender, CancelEventArgs e)
     {
+        if (_browse?.BatchActive == true)
+        {
+            e.Cancel = true;
+            return;
+        }
+
         if (sender is ContextMenu menu)
         {
             RebuildObjectMenu(menu.Items, ObjectMenuSurface.ThreadList, CurrentObjectMenuState());
@@ -1680,6 +1687,7 @@ public partial class MailShellView : UserControl
 
     private void OnShellKeyDown(object? sender, KeyEventArgs e)
     {
+        if (HandleBatchKey(e)) return;
         var composeSurface = ComposeSurface?.IsVisible == true;
         if (TryHandleAddressSuggestKey(e))
         {
@@ -1775,7 +1783,7 @@ public partial class MailShellView : UserControl
 
     private void OnThreadListDoubleTapped(object? sender, TappedEventArgs e)
     {
-        if (ComposeSurface?.IsVisible == true)
+        if (_browse?.BatchActive == true || ComposeSurface?.IsVisible == true)
         {
             return;
         }
@@ -2058,6 +2066,8 @@ public partial class MailShellView : UserControl
 
         _browse?.InvalidateSearch();
         _editingSearchIn = _browse?.NavigationVersion;
+        if (_browse?.BatchActive == true) ExitBatch(focusList: false);
+        else if (_browse is not null) BatchModeButton.IsEnabled = false;
         _searchTimer.Stop();
         _searchTimer.Start();
         if (MessageSearchBox?.IsFocused == true)
@@ -2208,6 +2218,7 @@ public partial class MailShellView : UserControl
         if (_editingSearchIn != _browse.NavigationVersion || query == _browse.SearchQuery)
         {
             _editingSearchIn = null;
+            BindBatchCommands();
             return;
         }
 
@@ -2346,6 +2357,12 @@ public partial class MailShellView : UserControl
     {
         if (_suppressSelectionHandlers || _browse is null)
         {
+            return;
+        }
+
+        if (_browse.BatchActive)
+        {
+            ReadBatchSelection();
             return;
         }
 
@@ -2677,6 +2694,7 @@ public partial class MailShellView : UserControl
 
     private void OnThreadListPointerPressed(object? sender, PointerPressedEventArgs e)
     {
+        if (_browse?.BatchActive == true) return;
         var point = e.GetCurrentPoint(ThreadsList);
         if (FindAncestorData<ThreadRow>(e.Source) is not { } row
             || !MailShellFormatting.CanSelectThreadRow(row))
@@ -4183,8 +4201,6 @@ public partial class MailShellView : UserControl
 
             var rows = BuildThreadRows(browse, compose);
             ThreadsList.ItemsSource = rows;
-            ThreadsList.SelectedItem = SelectThreadRow(rows, browse);
-            ScrollSelectedThreadIntoView();
             ResetReadingScrollIfThreadChanged(browse.SelectedThreadId);
             EmptyListText.IsVisible = hasAccounts && rows.Count == 0 && ComposeSurface?.IsVisible != true;
             EmptyListText.Text = EmptyListCopy(browse);
@@ -4197,6 +4213,8 @@ public partial class MailShellView : UserControl
             {
                 MessageSearchBox.Text = browse.SearchQuery;
             }
+            BindBatchSelection(rows, browse);
+            if (!browse.BatchActive) ScrollSelectedThreadIntoView();
 
             var parsedSearch = MessageSearch.Parse(browse.SearchQuery);
             if (UnreadFilterButton is not null)

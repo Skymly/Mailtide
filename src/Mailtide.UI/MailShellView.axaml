@@ -290,18 +290,34 @@
 
         <DockPanel Grid.Column="2" MinWidth="220" Margin="4,8">
           <DockPanel DockPanel.Dock="Top" Margin="0,0,0,8">
-            <TextBlock Name="ListHeaderText"
-                       DockPanel.Dock="Top"
-                       FontWeight="SemiBold"
-                       Margin="0,0,0,6"
-                       Text="Unified Inbox" />
+            <DockPanel DockPanel.Dock="Top" Margin="0,0,0,6">
+              <Button Name="BatchModeButton" DockPanel.Dock="Right" Content="Select" IsVisible="False"
+                      Padding="10,4" Click="OnBatchModeClick"
+                      ToolTip.Tip="Select conversations in this mailbox. Esc exits selection." />
+              <TextBlock Name="ListHeaderText" VerticalAlignment="Center" FontWeight="SemiBold"
+                         TextTrimming="CharacterEllipsis" Text="Unified Inbox" />
+            </DockPanel>
+            <StackPanel Name="BatchPanel" DockPanel.Dock="Bottom" IsVisible="False" Margin="0,6,0,0" Spacing="4">
+              <TextBlock Name="BatchCountText" FontWeight="SemiBold" TextWrapping="Wrap" />
+              <WrapPanel Name="BatchCommands">
+                <Button Name="BatchRead" Tag="Read" Content="Read" Padding="8,5" Margin="0,0,4,4" Click="OnBatchClick" />
+                <Button Name="BatchUnread" Tag="Unread" Content="Unread" Padding="8,5" Margin="0,0,4,4" Click="OnBatchClick" />
+                <Button Name="BatchStar" Tag="Star" Content="Star" Padding="8,5" Margin="0,0,4,4" Click="OnBatchClick" />
+                <Button Name="BatchUnstar" Tag="Unstar" Content="Unstar" Padding="8,5" Margin="0,0,4,4" Click="OnBatchClick" />
+                <Button Name="BatchArchive" Tag="Archive" Content="Archive" Padding="8,5" Margin="0,0,4,4" Click="OnBatchClick" />
+              </WrapPanel>
+              <TextBlock Name="BatchArchiveHint" TextWrapping="Wrap" Opacity="0.8" />
+              <TextBlock Name="BatchStatus" TextWrapping="Wrap" />
+              <WrapPanel>
+                <Button Name="BatchRetry" Content="Retry" IsVisible="False" Click="OnBatchClick" />
+                <Button Name="BatchCancel" Content="Cancel" IsVisible="False" Click="OnBatchCancel" />
+              </WrapPanel>
+            </StackPanel>
             <DockPanel>
-              <StackPanel DockPanel.Dock="Right"
-                          Orientation="Horizontal"
-                          Spacing="4"
-                          Margin="8,0,0,0">
+              <WrapPanel DockPanel.Dock="Bottom" Margin="0,4,0,0">
                 <Button Name="SortOrderButton"
                         Content="Newest"
+                        Margin="0,0,4,2"
                         Padding="8,4">
                   <Button.Flyout>
                     <MenuFlyout Opening="OnSortMenuOpening">
@@ -315,20 +331,24 @@
                 </Button>
                 <Button Name="AttachmentFilterButton"
                         Content="Files"
+                        Margin="0,0,4,2"
                         Padding="8,4"
                         Click="OnAttachmentFilterClick" />
                 <Button Name="FlaggedFilterButton"
                         Content="Flagged"
+                        Margin="0,0,4,2"
                         Padding="8,4"
                         Click="OnFlaggedFilterClick" />
                 <Button Name="UnreadFilterButton"
                         Content="Unread"
+                        Margin="0,0,0,2"
                         Padding="8,4"
                         Click="OnUnreadFilterClick" />
-              </StackPanel>
+              </WrapPanel>
               <Grid>
                 <TextBox Name="MessageSearchBox"
-                         PlaceholderText="Search  from:  to:  in:  filename:  larger:  msgid:"
+                         PlaceholderText="Search messages"
+                         ToolTip.Tip="Search by text or use from:  to:  in:  filename:  larger:  msgid:"
                          GotFocus="OnMessageSearchGotFocus"
                          KeyDown="OnMessageSearchKeyDown" />
                 <Popup Name="SearchHistoryPopup"
@@ -347,6 +367,7 @@
           </DockPanel>
           <Grid>
             <ListBox Name="ThreadsList"
+                     Focusable="True"
                      SelectionChanged="OnThreadSelectionChanged"
                      DoubleTapped="OnThreadListDoubleTapped">
               <ListBox.ContextMenu>

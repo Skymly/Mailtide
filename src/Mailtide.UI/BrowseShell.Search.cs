@@ -32,6 +32,7 @@ public sealed partial class BrowseShell
     {
         lock (_listingGate)
         {
+            EndBatch();
             ++NavigationVersion;
             _searchPending = false;
             _awaitingFirstInbox = null;
@@ -49,6 +50,7 @@ public sealed partial class BrowseShell
         {
             if (_listingVersion != version || _searchPending) return;
             Threads = threads;
+            ReconcileBatch();
             ApplyThreadListing();
             if (SelectedThreadId is null) ClearMessageDetail();
             else RefreshListedCards();
@@ -82,6 +84,7 @@ public sealed partial class BrowseShell
         lock (_listingGate)
         {
             if (refresh && (_searchPending || query != SearchQuery)) return;
+            if (query != SearchQuery) EndBatch();
             version = ++_listingVersion;
             if (ShowingOutbox)
             {
@@ -151,6 +154,7 @@ public sealed partial class BrowseShell
         Threads = listing.Threads;
         Messages = listing.Messages;
         _searchHits = listing.Hits;
+        ReconcileBatch();
         if (listing.Reading is { } open)
         {
             // Opening an unread hit removes it from is:unread. Keep the reader

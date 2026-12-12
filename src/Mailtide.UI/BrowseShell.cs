@@ -1465,6 +1465,7 @@ public sealed partial class BrowseShell
     {
         var version = _listingVersion;
         await LoadAccountsAsync(cancellationToken).ConfigureAwait(false);
+        await RefreshRejectedBatchAsync(cancellationToken).ConfigureAwait(false);
         if (version != _listingVersion || _searchPending)
         {
             return;
