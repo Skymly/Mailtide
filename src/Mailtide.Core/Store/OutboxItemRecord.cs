@@ -24,6 +24,8 @@ internal sealed class OutboxItemRecord
 
     public OutboxItemState State { get; set; }
 
+    public int? AttachmentCount { get; set; }
+
     public string? ErrorMessage { get; set; }
 
     public string AttemptsJson { get; set; } = "[]";

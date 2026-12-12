@@ -4,22 +4,43 @@ namespace Mailtide.Core.Store;
 
 internal static class AttachmentBlob
 {
+    internal static string RelativePath(Guid accountId, Guid attachmentId) =>
+        Path.Combine("accounts", accountId.ToString("D"), "blobs", attachmentId.ToString("D"));
+
+    // Earlier stores persisted the creating OS's separator. Only accept the two
+    // canonical forms for this Account. Never resolve a path supplied by a row directly.
+    internal static bool TryParsePath(Guid accountId, string relativePath, out Guid attachmentId)
+    {
+        var normalized = relativePath.Replace('\\', '/');
+        if (Guid.TryParseExact(Path.GetFileName(normalized), "D", out var id)
+            && normalized == $"accounts/{accountId:D}/blobs/{id:D}"
+            && (relativePath == normalized || !relativePath.Contains('/')))
+        {
+            attachmentId = id;
+            return true;
+        }
+        attachmentId = default;
+        return false;
+    }
+
+    internal static string ResolvePath(string appDataDirectory, Guid accountId, string relativePath) =>
+        TryParsePath(accountId, relativePath, out var id)
+            ? Path.Combine(appDataDirectory, RelativePath(accountId, id))
+            : throw new InvalidDataException("Invalid attachment location.");
+
     internal static async Task<AttachmentRecord> StoreAsync(
         Guid accountId,
         Guid messageId,
         RemoteAttachment remote,
         string appDataDirectory,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Guid? allocatedId = null)
     {
         ArgumentNullException.ThrowIfNull(remote);
         ArgumentException.ThrowIfNullOrWhiteSpace(appDataDirectory);
 
-        var attachmentId = Guid.NewGuid();
-        var blobRelativePath = Path.Combine(
-            "accounts",
-            accountId.ToString("D"),
-            "blobs",
-            attachmentId.ToString("D"));
+        var attachmentId = allocatedId ?? Guid.NewGuid();
+        var blobRelativePath = RelativePath(accountId, attachmentId);
         var absolutePath = Path.Combine(appDataDirectory, blobRelativePath);
         bool wrote;
         try

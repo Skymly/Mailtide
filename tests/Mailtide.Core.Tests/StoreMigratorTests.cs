@@ -114,7 +114,7 @@ public sealed class StoreMigratorTests
             command.CommandText = "SELECT count(*) FROM MessageFts";
             Assert.AreEqual(2L, command.ExecuteScalar());
             command.CommandText = "SELECT Version FROM SchemaVersion";
-            Assert.AreEqual(9L, command.ExecuteScalar());
+            Assert.AreEqual((long)StoreMigrator.CurrentVersion, command.ExecuteScalar());
             command.CommandText = """
                 SELECT count(*) FROM sqlite_schema WHERE type='index' AND name IN (
                     'IX_Messages_AccountId_MailboxId_IsRead', 'IX_Messages_MailboxId',

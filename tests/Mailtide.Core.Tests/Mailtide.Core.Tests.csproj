@@ -7,6 +7,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <None Update="ReleaseV2.sql" CopyToOutputDirectory="PreserveNewest" />
     <ProjectReference Include="..\..\src\Mailtide.Core\Mailtide.Core.csproj" />
   </ItemGroup>
 

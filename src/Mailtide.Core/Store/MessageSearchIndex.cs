@@ -20,7 +20,8 @@ internal static class MessageSearchIndex
             VALUES ((SELECT SearchId FROM MessageSearchKeys WHERE MessageId=$id),
                     lower($id), $subject, $from, $body, $html);
             INSERT OR REPLACE INTO MessageSubstringFts(rowid, Subject, FromAddress, BodyText)
-            VALUES (last_insert_rowid(), lower($subject), lower($from), lower($body));
+            VALUES (last_insert_rowid(), lower($subject), lower($from),
+                    lower(CASE WHEN $html='' THEN $body ELSE $body || char(10) || $html END));
             """;
         foreach (var name in new[] { "$id", "$subject", "$from", "$body", "$html" })
         {
@@ -49,8 +50,18 @@ internal static class MessageSearchIndex
             UPDATE MessageFts SET Subject={subject}, FromAddress={fromAddress}
             WHERE rowid=(SELECT SearchId FROM MessageSearchKeys WHERE MessageId={messageId});
             INSERT OR REPLACE INTO MessageSubstringFts(rowid, Subject, FromAddress, BodyText)
-            SELECT rowid, lower(Subject), lower(FromAddress), lower(BodyText)
+            SELECT rowid, lower(Subject), lower(FromAddress),
+                   lower(CASE WHEN HtmlText='' THEN BodyText ELSE BodyText || char(10) || HtmlText END)
             FROM MessageFts WHERE rowid=(SELECT SearchId FROM MessageSearchKeys WHERE MessageId={messageId});
+            """, cancellationToken);
+
+    // V13 adds stripped HTML to the contentless trigram index without touching stable keys,
+    // reparsing MIME or rewriting plain-text-only rows. Parsed search terms cannot span a newline.
+    public static Task IndexHtmlSubstringsAsync(MailtideDbContext db, CancellationToken cancellationToken) =>
+        db.Database.ExecuteSqlRawAsync("""
+            INSERT OR REPLACE INTO MessageSubstringFts(rowid, Subject, FromAddress, BodyText)
+            SELECT rowid, lower(Subject), lower(FromAddress), lower(BodyText || char(10) || HtmlText)
+            FROM MessageFts WHERE HtmlText <> '';
             """, cancellationToken);
 
     // Called inside the V9 migration transaction. INSERT ... SELECT streams the
@@ -111,6 +122,16 @@ internal static class MessageSearchIndex
 
     public static IQueryable<Guid> SubstringMatches(MailtideDbContext db, string lowerNeedle)
     {
+        if (!CanIndexSubstring(lowerNeedle))
+        {
+            // FTS5 trigrams need three code points. Read visible text, never HTML markup.
+            return db.Database.SqlQuery<Guid>($"""
+                SELECT upper(MessageId) AS Value FROM MessageFts
+                WHERE instr(lower(Subject), {lowerNeedle}) OR instr(lower(FromAddress), {lowerNeedle})
+                   OR instr(lower(BodyText), {lowerNeedle}) OR instr(lower(HtmlText), {lowerNeedle})
+                """);
+        }
+
         // Index precisely the same SQLite lower() values as the short-needle
         // instr fallback. MATCH is a literal contiguous trigram phrase.
         var phrase = Quote(lowerNeedle);

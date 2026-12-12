@@ -302,37 +302,13 @@ public sealed partial class MailtideApp
         {
             foreach (var exclude in textExcludes)
             {
-                var needle = exclude.ToLowerInvariant();
-                if (MessageSearchIndex.CanIndexSubstring(needle))
-                {
-                    var excluded = MessageSearchIndex.SubstringMatches(_db, needle);
-                    scoped = scoped.Where(m => !excluded.Contains(m.Id));
-                }
-                else
-                {
-                    scoped = scoped.Where(m => !m.Subject.ToLower().Contains(needle)
-                        && !m.FromAddress.ToLower().Contains(needle) && !m.BodyText.ToLower().Contains(needle));
-                }
+                scoped = FilterText(scoped, exclude, excludeMatches: true);
             }
         }
 
         if (!string.IsNullOrEmpty(parsed.Text))
         {
-            var needle = parsed.Text.ToLowerInvariant();
-            var prefix = MessageSearchIndex.PrefixMatches(_db, parsed.Text);
-            if (MessageSearchIndex.CanIndexSubstring(needle))
-            {
-                var substring = MessageSearchIndex.SubstringMatches(_db, needle);
-                scoped = scoped.Where(m => prefix.Contains(m.Id) || substring.Contains(m.Id)
-                    || _db.Attachments.Any(a => a.MessageId == m.Id && a.FileName.ToLower().Contains(needle)));
-            }
-            else
-            {
-                scoped = scoped.Where(m => prefix.Contains(m.Id)
-                    || m.Subject.ToLower().Contains(needle) || m.FromAddress.ToLower().Contains(needle)
-                    || m.BodyText.ToLower().Contains(needle)
-                    || _db.Attachments.Any(a => a.MessageId == m.Id && a.FileName.ToLower().Contains(needle)));
-            }
+            scoped = FilterText(scoped, parsed.Text, excludeMatches: false);
         }
 
         var records = await MessageHeaders(scoped).ToListAsync(cancellationToken).ConfigureAwait(false);
@@ -379,6 +355,17 @@ public sealed partial class MailtideApp
         return OrderMessages(records, snippets);
     }
 
+    private IQueryable<MessageRecord> FilterText(
+        IQueryable<MessageRecord> scoped, string text, bool excludeMatches)
+    {
+        var needle = text.ToLowerInvariant();
+        var prefix = MessageSearchIndex.PrefixMatches(_db, text);
+        var substring = MessageSearchIndex.SubstringMatches(_db, needle);
+        return scoped.Where(m => (prefix.Contains(m.Id) || substring.Contains(m.Id)
+            || _db.Attachments.Any(a => a.MessageId == m.Id && a.FileName.ToLower().Contains(needle)))
+            != excludeMatches);
+    }
+
     private async Task<Dictionary<Guid, string>> SearchSnippetsAsync(
         List<MessageHeader> matches, string needle, CancellationToken cancellationToken)
     {
@@ -386,10 +373,11 @@ public sealed partial class MailtideApp
         foreach (var ids in matches.Select(m => m.Id).Chunk(400))
         {
             var htmlIds = new List<Guid>();
-            var bodies = _db.Messages.Where(m => ids.Contains(m.Id)).Select(m => new { m.Id, m.BodyText });
+            var bodies = _db.Messages.Where(m => ids.Contains(m.Id))
+                .Select(m => new { m.Id, m.BodyText, HasHtml = m.BodyHtml != null });
             await foreach (var body in bodies.AsAsyncEnumerable().WithCancellation(cancellationToken).ConfigureAwait(false))
             {
-                if (string.IsNullOrWhiteSpace(body.BodyText))
+                if (body.HasHtml && !body.BodyText.Contains(needle, StringComparison.OrdinalIgnoreCase))
                 {
                     htmlIds.Add(body.Id);
                 }
@@ -404,7 +392,11 @@ public sealed partial class MailtideApp
                 var html = _db.Messages.Where(m => htmlIds.Contains(m.Id)).Select(m => new { m.Id, m.BodyHtml });
                 await foreach (var body in html.AsAsyncEnumerable().WithCancellation(cancellationToken).ConfigureAwait(false))
                 {
-                    snippets[body.Id] = MessagePreview.FromBodyText(HtmlText.Strip(body.BodyHtml), needle);
+                    var text = HtmlText.Strip(body.BodyHtml);
+                    if (text.Contains(needle, StringComparison.OrdinalIgnoreCase))
+                    {
+                        snippets[body.Id] = MessagePreview.FromBodyText(text, needle);
+                    }
                 }
             }
         }

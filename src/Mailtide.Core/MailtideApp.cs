@@ -79,7 +79,17 @@ public sealed partial class MailtideApp : IAsyncDisposable
             .Options;
 
         var db = new MailtideDbContext(options);
-        await StoreMigrator.ApplyAsync(db, cancellationToken).ConfigureAwait(false);
+        try
+        {
+            using var startup = await AcquireStartupLeaseAsync(appDataDirectory, cancellationToken).ConfigureAwait(false);
+            await StoreMigrator.ApplyAsync(db, cancellationToken).ConfigureAwait(false);
+            await SyncBlobJournal.RecoverAsync(db, appDataDirectory, cancellationToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            await db.DisposeAsync().ConfigureAwait(false);
+            throw;
+        }
 
         return new MailtideApp(
             appDataDirectory,

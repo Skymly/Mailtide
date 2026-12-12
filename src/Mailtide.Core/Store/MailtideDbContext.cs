@@ -13,6 +13,8 @@ internal sealed class MailtideDbContext : DbContext
 
     public DbSet<MailboxRecord> Mailboxes => Set<MailboxRecord>();
 
+    public DbSet<PendingFlag> PendingFlags => Set<PendingFlag>();
+
     public DbSet<MessageRecord> Messages => Set<MessageRecord>();
 
     public DbSet<AttachmentRecord> Attachments => Set<AttachmentRecord>();
@@ -29,6 +31,11 @@ internal sealed class MailtideDbContext : DbContext
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
+        var pending = modelBuilder.Entity<PendingFlag>();
+        pending.HasKey(p => p.Id);
+        pending.HasIndex(p => new { p.MessageId, p.Star }).IsUnique();
+        pending.HasIndex(p => new { p.AccountId, p.MailboxId });
+
         var account = modelBuilder.Entity<AccountRecord>();
         account.ToTable("Accounts");
         account.HasKey(a => a.Id);
