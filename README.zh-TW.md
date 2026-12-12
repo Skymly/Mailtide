@@ -49,6 +49,15 @@ v1 的 Android 版使用共用的桌面 / 平板寬度介面，手機 / 窄螢�
 
 領域詞彙（Account、Person、Message、Mailbox、Unified Inbox、Outbox、Credential）定義於 [`CONTEXT.md`](CONTEXT.md)。
 
+## 閱讀、多選與復原
+
+- 離線開啟已快取的郵件後，已讀、未讀和星號變更會保留到下次啟動。連線後可手動同步。伺服器拒絕變更時，先檢查權限或重新授權再重試。首次同步分批顯示新郵件，中斷後重新開啟應用程式並同步即可繼續收信。
+- 在單一 Mailbox 點 **Select** 後逐一點選，或用 Ctrl 加點選、Shift 加點選、Ctrl+A 多選。先核對對話數和郵件數。未篩選時會處理所選對話在此資料夾中的郵件。使用 `is:unread` 等篩選時，只處理符合條件的郵件。多選不會改變閱讀中的郵件，點 **Done** 或按 Esc 返回單選。
+- **Archive** 需要帳戶連線且有可用的封存目的地。只重試應用程式列出的失敗項目。移動結果不明時，先同步並核對來源和封存資料夾。
+- 如果其他視窗改過同一份草稿，先保留尚未儲存的文字，再重新開啟草稿，核對收件人、本文和附件後傳送。登入時若斷線，請在恢復連線後重試，帳戶提示需登入時再重新授權。
+- 在 Outbox 中，附件遺失或損壞時先還原檔案再重試，也可用 **Edit in Drafts** 更換附件。傳送結果不明時先向服務商或收件人查證。確認收到後選 **I verified receipt…**。**Send again…** 可能重複投遞。已確認接收的郵件只會補做本機清理。
+- 舊資料庫開啟失敗時保留完整資料目錄，檢查空間與權限，關閉其他視窗後重啟。已有本機郵件時，更換信箱地址或 IMAP 伺服器請新增帳戶。詳見[郵件操作與復原設計](docs/adr/0006-durable-mail-operations.md)。
+
 ## 儲存庫結構
 
 ```
@@ -77,6 +86,7 @@ v1 的 Android 版使用共用的桌面 / 平板寬度介面，手機 / 窄螢�
 
   預設的 `Restore` / `Compile` / `Test` 與 Desktop 發布不會還原 Android 主機。若執行 `CompileAndroid` 時出現 `NETSDK1147`（`wasm-tools`），請執行 `dotnet workload restore` 使 workload 與 `rollForward` 選取的 SDK 一致。
 
+- **Linux 圖形環境**需要 X11 或 XWayland、GTK 3，HTML 郵件使用 WebKitGTK 4.1。
 - **Linux 桌面憑證：** 可運作的 Freedesktop Secret Service（libsecret）
 - **選用 — OAuth 帳戶類型：** 公開 OAuth 用戶端 ID（參閱下方 [OAuth 組態](#oauth-組態)）。QQ 郵箱與手動 IMAP/SMTP 不需要這些設定。
 
