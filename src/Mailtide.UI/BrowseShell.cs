@@ -1919,7 +1919,7 @@ public sealed class BrowseShell
         {
             var items = await _app.ListOutboxAsync(account.Id, cancellationToken).ConfigureAwait(false);
             counts[account.Id] = items.Count;
-            failed[account.Id] = items.Count(item => item.State == OutboxItemState.Failed);
+            failed[account.Id] = items.Count(item => item.NeedsAttention);
         }
 
         OutboxCounts = counts;

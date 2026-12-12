@@ -58,7 +58,9 @@ public sealed class ThreadRow
 
     public string CountTip => $"{MessageCount} messages";
 
-    public bool IsFailedOutbox => OutboxItem?.State == OutboxItemState.Failed;
+    public bool IsFailedOutbox => OutboxItem?.NeedsAttention == true;
+
+    public string OutboxBadge => OutboxItem?.State == OutboxItemState.Unconfirmed ? "Verify" : "Failed";
 
     public string DateTip =>
         MailShellFormatting.DateTip(SortDate, DateLabel, SizeBytes);

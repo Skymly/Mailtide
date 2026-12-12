@@ -385,7 +385,7 @@
                                      Opacity="{Binding FlagOpacity}"
                                      IsVisible="{Binding CanFlag}"
                                      ToolTip.Tip="Flagged" />
-                          <TextBlock Text="Failed"
+                          <TextBlock Text="{Binding OutboxBadge}"
                                      IsVisible="{Binding IsFailedOutbox}"
                                      Foreground="{DynamicResource SystemControlErrorTextForegroundBrush}"
                                      FontSize="11" />
@@ -621,6 +621,7 @@
             </DockPanel>
             <TextBlock Name="OutboxStateText"
                        DockPanel.Dock="Top"
+                       TextWrapping="Wrap"
                        Opacity="0.7"
                        Margin="0,8,0,0" />
             <TextBlock Name="OutboxErrorText"
@@ -628,12 +629,23 @@
                        Opacity="0.7"
                        TextWrapping="Wrap"
                        Margin="0,8,0,0" />
-            <TextBlock Name="OutboxTimelineText"
-                       DockPanel.Dock="Top"
-                       Opacity="0.7"
-                       FontSize="12"
-                       TextWrapping="Wrap"
-                       Margin="0,8,0,0" />
+            <WrapPanel Name="OutboxCheckPanel" DockPanel.Dock="Top" IsVisible="False">
+              <Button Content="I verified receipt…" Margin="0,8,8,0" Click="OnConfirmReceiptClick" />
+              <Button Content="Send again…" Margin="0,8,0,0" Click="OnRequeueUnconfirmedClick" />
+            </WrapPanel>
+            <Button Name="EditFailedOutboxButton"
+                    DockPanel.Dock="Top"
+                    Content="Edit in Drafts"
+                    IsVisible="False"
+                    Margin="0,8,0,0"
+                    Click="OnEditFailedOutboxClick" />
+            <ScrollViewer DockPanel.Dock="Top" MaxHeight="128">
+              <TextBlock Name="OutboxTimelineText"
+                         Opacity="0.7"
+                         FontSize="12"
+                         TextWrapping="Wrap"
+                         Margin="0,8,0,0" />
+            </ScrollViewer>
             <ScrollViewer>
               <TextBox Name="OutboxBodyBox"
                        IsReadOnly="True"

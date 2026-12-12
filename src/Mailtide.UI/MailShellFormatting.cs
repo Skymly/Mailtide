@@ -1382,6 +1382,10 @@ public static class MailShellFormatting
             OutboxAttemptKind.Attempted => "Send attempt",
             OutboxAttemptKind.Failed => "Failed",
             OutboxAttemptKind.Requeued => "Re-queued",
+            OutboxAttemptKind.Unconfirmed => "Check delivery",
+            OutboxAttemptKind.ConfirmedByUser => "You confirmed receipt",
+            OutboxAttemptKind.RequeuedByUser => "You requested a resend",
+            OutboxAttemptKind.Accepted => "Accepted by server",
             _ => attempt.Kind.ToString(),
         };
         var line = label + " " + DateLabel(attempt.At);
@@ -1403,7 +1407,7 @@ public static class MailShellFormatting
         }
 
         var parsed = MessageSearch.Parse(query);
-        if (parsed.FailedOnly && item.State != OutboxItemState.Failed)
+        if (parsed.FailedOnly && !item.NeedsAttention)
         {
             return false;
         }
@@ -1913,7 +1917,7 @@ public sealed record TypeaheadAdvance(string Prefix, ThreadRow? Row);
 
 public sealed record NavTypeaheadAdvance(string Prefix, ShellNavItem? Item);
 
-public sealed class ConversationCard
+public sealed record ConversationCard
 {
     public required MessageInfo Message { get; init; }
 
