@@ -9,8 +9,9 @@ namespace Mailtide.Desktop.Host;
 [SupportedOSPlatform("linux")]
 internal static class LibsecretNative
 {
-    private const string Libsecret = "secret-1";
-    private const string GLib = "glib-2.0";
+    // Runtime packages ship versioned SONAMEs. Unversioned links require development packages.
+    private const string Libsecret = "libsecret-1.so.0";
+    private const string GLib = "libglib-2.0.so.0";
 
     public const int SchemaNone = 0;
     public const int SchemaAttributeString = 0;
