@@ -31,6 +31,19 @@ public sealed class ShellNavItem
 
     public AccountSyncState SyncState { get; init; }
 
+    public FlagSyncSummary Flags { get; init; }
+
+    public bool RequiresSignIn { get; init; }
+
+    public bool ShowFlagStatus => Flags != default;
+
+    public string FlagStatus => string.Join(" · ", new[]
+    {
+        Flags.Pending == 0 ? null : $"{Flags.Pending} pending sync",
+        Flags.Failed == 0 ? null : $"{Flags.Failed} failed",
+        RequiresSignIn ? "Sign in to sync" : Flags.Failed > 0 ? "Sync to retry" : null,
+    }.Where(text => text is not null));
+
     public IReadOnlyList<ShellNavItem> Children { get; init; } = [];
 
     public bool IsFavoritePin { get; init; }

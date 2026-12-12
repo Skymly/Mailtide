@@ -271,8 +271,15 @@
                                DockPanel.Dock="Right"
                                IsIndeterminate="True"
                                IsVisible="{Binding IsSyncing}" />
-                  <TextBlock Text="{Binding Title}"
-                             TextTrimming="CharacterEllipsis" />
+                  <StackPanel>
+                    <TextBlock Text="{Binding Title}"
+                               ToolTip.Tip="{Binding Title}"
+                               TextTrimming="CharacterEllipsis" />
+                    <TextBlock Text="{Binding FlagStatus}"
+                               IsVisible="{Binding ShowFlagStatus}"
+                               TextWrapping="Wrap"
+                               FontSize="11" />
+                  </StackPanel>
                 </DockPanel>
               </TreeDataTemplate>
             </TreeView.ItemTemplate>

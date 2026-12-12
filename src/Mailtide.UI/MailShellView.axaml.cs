@@ -237,7 +237,7 @@ public partial class MailShellView : UserControl
         ComposeHtmlBox.TextChanged += OnComposeTextChanged;
         if (MessageSearchBox is not null)
         {
-            MessageSearchBox.TextChanged += OnSearchTextChanged;
+            MessageSearchBox.TextChanging += OnSearchTextChanging;
         }
 
         if (ComposeSurface is not null)
@@ -2045,13 +2045,19 @@ public partial class MailShellView : UserControl
         return false;
     }
 
-    private void OnSearchTextChanged(object? sender, TextChangedEventArgs e)
+    private int? _editingSearchIn;
+
+    // TextChanging is synchronous, so an earlier query cannot finish and replace a
+    // newer keystroke between this edit and the debounce timer.
+    private void OnSearchTextChanging(object? sender, TextChangingEventArgs e)
     {
         if (_suppressSelectionHandlers)
         {
             return;
         }
 
+        _browse?.InvalidateSearch();
+        _editingSearchIn = _browse?.NavigationVersion;
         _searchTimer.Stop();
         _searchTimer.Start();
         if (MessageSearchBox?.IsFocused == true)
@@ -2178,7 +2184,8 @@ public partial class MailShellView : UserControl
         try
         {
             _searchTimer.Stop();
-            var query = toggle(browse.SearchQuery);
+            _editingSearchIn = null;
+            var query = toggle(MessageSearchBox?.Text ?? browse.SearchQuery);
             await browse.SearchAsync(query).ConfigureAwait(true);
             await browse.RememberRecentSearchAsync(query).ConfigureAwait(true);
             BindAfterSearch();
@@ -2198,15 +2205,20 @@ public partial class MailShellView : UserControl
         }
 
         var query = MessageSearchBox.Text ?? string.Empty;
-        if (query == _browse.SearchQuery)
+        if (_editingSearchIn != _browse.NavigationVersion || query == _browse.SearchQuery)
         {
+            _editingSearchIn = null;
             return;
         }
 
         try
         {
             await _browse.SearchAsync(query).ConfigureAwait(true);
-            BindAfterSearch();
+            if (MessageSearchBox.Text == query && _editingSearchIn == _browse.NavigationVersion)
+            {
+                _editingSearchIn = null;
+                BindAfterSearch();
+            }
         }
         catch (Exception ex)
         {
@@ -4177,7 +4189,11 @@ public partial class MailShellView : UserControl
             EmptyListText.IsVisible = hasAccounts && rows.Count == 0 && ComposeSurface?.IsVisible != true;
             EmptyListText.Text = EmptyListCopy(browse);
             ListHeaderText.Text = ListHeader(browse);
-            if (MessageSearchBox.Text != browse.SearchQuery)
+            if (_editingSearchIn != browse.NavigationVersion || MessageSearchBox.Text == browse.SearchQuery)
+            {
+                _editingSearchIn = null;
+            }
+            if (_editingSearchIn is null && MessageSearchBox.Text != browse.SearchQuery)
             {
                 MessageSearchBox.Text = browse.SearchQuery;
             }
@@ -4435,12 +4451,13 @@ public partial class MailShellView : UserControl
                 browse.ListSort);
         }
 
+        var needle = MailShellFormatting.SearchHighlightNeedle(browse.SearchQuery);
         return MailShellFormatting.SortThreadRows(
-            browse.Threads.Select(thread => ToThreadRow(browse, thread)).ToList(),
+            browse.Threads.Select(thread => ToThreadRow(browse, thread, needle)).ToList(),
             browse.ListSort);
     }
 
-    private static ThreadRow ToThreadRow(BrowseShell browse, MessageThreadInfo thread)
+    private static ThreadRow ToThreadRow(BrowseShell browse, MessageThreadInfo thread, string? needle)
     {
         var latest = thread.Latest;
         var role = MailboxRoleOf(browse, latest.MailboxId);
@@ -4456,7 +4473,7 @@ public partial class MailShellView : UserControl
             Subject = MailShellFormatting.Subject(latest.Subject),
             Preview = MailShellFormatting.ConversationSnippet(
                 (browse.MatchingSearchMessage(thread) ?? latest).Preview,
-                MailShellFormatting.SearchHighlightNeedle(browse.SearchQuery)),
+                needle),
             DateLabel = MailShellFormatting.ListRightLabel(
                 browse.ListSort,
                 MailShellFormatting.DateLabel(latest.ReceivedAt),
