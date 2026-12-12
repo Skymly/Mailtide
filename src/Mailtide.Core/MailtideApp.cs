@@ -36,6 +36,8 @@ public sealed partial class MailtideApp : IAsyncDisposable
     private readonly object _inboxArrivalGate = new();
     private CancellationTokenSource? _foregroundCts;
     private Task? _foregroundTask;
+    private readonly CancellationTokenSource _shutdown = new();
+    private Task? _disposeTask;
     public static readonly TimeSpan DefaultForegroundSyncInterval = TimeSpan.FromMinutes(5);
 
     internal MailtideApp(
@@ -48,7 +50,7 @@ public sealed partial class MailtideApp : IAsyncDisposable
     {
         _appDataDirectory = appDataDirectory;
         _secureStorage = secureStorage;
-        _auth = new AccountCredentialAuth(oauthClient, secureStorage);
+        _auth = new AccountCredentialAuth(oauthClient, secureStorage, appDataDirectory);
         _imapClientFactory = imapClientFactory;
         _smtpClientFactory = smtpClientFactory;
         _db = db;
@@ -326,10 +328,12 @@ public sealed partial class MailtideApp : IAsyncDisposable
         Guid accountId,
         CancellationToken cancellationToken = default)
     {
+        using var lease = TryAcquireSmtpLease(accountId)
+            ?? throw new InvalidOperationException("Sending is in progress. Check the Outbox before removing this Account.");
         await _dbGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            var record = await _db.Accounts
+            var record = await _db.Accounts.AsNoTracking()
                 .SingleOrDefaultAsync(a => a.Id == accountId, cancellationToken)
                 .ConfigureAwait(false);
 
@@ -339,48 +343,32 @@ public sealed partial class MailtideApp : IAsyncDisposable
             }
 
             // Clear the Credential first so a later store failure cannot leave an orphaned secret.
-            await _secureStorage
-                .DeleteSecretAsync(record.CredentialHandle, cancellationToken)
+            await _auth
+                .DeleteCredentialSecretAsync(record.CredentialHandle, cancellationToken)
                 .ConfigureAwait(false);
 
-            var mailboxes = await _db.Mailboxes
-                .Where(m => m.AccountId == accountId)
-                .ToListAsync(cancellationToken)
-                .ConfigureAwait(false);
-            var messages = await _db.Messages
-                .Where(m => m.AccountId == accountId)
-                .ToListAsync(cancellationToken)
-                .ConfigureAwait(false);
-            var attachments = await _db.Attachments
-                .Where(a => a.AccountId == accountId)
-                .ToListAsync(cancellationToken)
-                .ConfigureAwait(false);
-            var drafts = await _db.Drafts
-                .Where(d => d.AccountId == accountId)
-                .ToListAsync(cancellationToken)
-                .ConfigureAwait(false);
-            var draftAttachments = await _db.DraftAttachments
-                .Where(a => a.AccountId == accountId)
-                .ToListAsync(cancellationToken)
-                .ConfigureAwait(false);
-            var outboxItems = await _db.OutboxItems
-                .Where(o => o.AccountId == accountId)
-                .ToListAsync(cancellationToken)
-                .ConfigureAwait(false);
-            var outboxAttachments = await _db.OutboxAttachments
-                .Where(a => a.AccountId == accountId)
-                .ToListAsync(cancellationToken)
-                .ConfigureAwait(false);
-            _db.Attachments.RemoveRange(attachments);
-            _db.Messages.RemoveRange(messages);
-            _db.Mailboxes.RemoveRange(mailboxes);
-            _db.DraftAttachments.RemoveRange(draftAttachments);
-            _db.Drafts.RemoveRange(drafts);
-            _db.OutboxAttachments.RemoveRange(outboxAttachments);
-            _db.OutboxItems.RemoveRange(outboxItems);
-
-            _db.Accounts.Remove(record);
-            await _db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+            // Keep all tables in a single transaction without materializing every
+            // cached body and attachment in a tracked object graph.
+            await using var transaction = await _db.Database.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+            await _db.PendingFlags.Where(r => r.AccountId == accountId)
+                .ExecuteDeleteAsync(cancellationToken).ConfigureAwait(false);
+            await _db.Attachments.Where(r => r.AccountId == accountId)
+                .ExecuteDeleteAsync(cancellationToken).ConfigureAwait(false);
+            await _db.Messages.Where(r => r.AccountId == accountId)
+                .ExecuteDeleteAsync(cancellationToken).ConfigureAwait(false);
+            await _db.Mailboxes.Where(r => r.AccountId == accountId)
+                .ExecuteDeleteAsync(cancellationToken).ConfigureAwait(false);
+            await _db.DraftAttachments.Where(r => r.AccountId == accountId)
+                .ExecuteDeleteAsync(cancellationToken).ConfigureAwait(false);
+            await _db.Drafts.Where(r => r.AccountId == accountId)
+                .ExecuteDeleteAsync(cancellationToken).ConfigureAwait(false);
+            await _db.OutboxAttachments.Where(r => r.AccountId == accountId)
+                .ExecuteDeleteAsync(cancellationToken).ConfigureAwait(false);
+            await _db.OutboxItems.Where(r => r.AccountId == accountId)
+                .ExecuteDeleteAsync(cancellationToken).ConfigureAwait(false);
+            await _db.Accounts.Where(a => a.Id == accountId)
+                .ExecuteDeleteAsync(cancellationToken).ConfigureAwait(false);
+            await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
 
             lock (_statusGate)
             {
@@ -395,6 +383,7 @@ public sealed partial class MailtideApp : IAsyncDisposable
         }
         finally
         {
+            _db.ChangeTracker.Clear();
             _dbGate.Release();
         }
     }
@@ -404,53 +393,109 @@ public sealed partial class MailtideApp : IAsyncDisposable
     /// Blank/omitted <see cref="ManualAccountDraft.Password"/> keeps the existing secret.
     /// Missing Account is a no-op (returns null), matching <see cref="RemoveAccountAsync"/>.
     /// </summary>
-    public async Task<AccountInfo?> UpdateManualAccountAsync(
+    public Task<AccountInfo?> UpdateManualAccountAsync(
         Guid accountId,
         ManualAccountDraft draft,
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(draft);
-
-        await _dbGate.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
+        return UpdateBindingAsync(accountId, draft.EmailAddress, async (record, ct) =>
         {
-            var record = await _db.Accounts
-                .SingleOrDefaultAsync(a => a.Id == accountId, cancellationToken)
-                .ConfigureAwait(false);
-
-            if (record is null)
-            {
-                return null;
-            }
-
             if (record.CredentialKind != CredentialKind.Password)
-            {
-                throw new InvalidOperationException(
-                    $"Account '{accountId}' is not a Password Account.");
-            }
+                throw new InvalidOperationException($"Account '{accountId}' is not a Password Account.");
 
             if (!string.IsNullOrWhiteSpace(draft.Password))
-            {
-                await _secureStorage
-                    .StoreSecretAsync(record.CredentialHandle, draft.Password, cancellationToken)
-                    .ConfigureAwait(false);
-            }
+                await _secureStorage.StoreSecretAsync(record.CredentialHandle, draft.Password, ct).ConfigureAwait(false);
 
             record.DisplayName = draft.DisplayName;
-            record.EmailAddress = draft.EmailAddress;
             record.ImapHost = draft.ImapHost;
             record.ImapPort = draft.ImapPort;
             record.SmtpHost = draft.SmtpHost;
             record.SmtpPort = draft.SmtpPort;
+        }, cancellationToken, draft);
+    }
 
-            await _db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
-            SetStatus(accountId, AccountStatus.Idle());
-            return ToInfo(record);
-        }
-        finally
+    // UIDVALIDITY only identifies a Mailbox within the same login. Changing
+    // identity on a populated Account can redirect a pending STORE or Outbox.
+    private async Task<AccountInfo?> UpdateBindingAsync(Guid accountId, string email,
+        Func<AccountRecord, CancellationToken, Task> update, CancellationToken cancellationToken,
+        ManualAccountDraft? manual = null)
+    {
+        var gate = AccountWorkGate(accountId);
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(_shutdown.Token, cancellationToken);
+        var ct = lifetime.Token;
+        await gate.WaitAsync(ct).ConfigureAwait(false);
+        try
         {
-            _dbGate.Release();
+            const string busy = "This Account is busy in another window. Wait for sync and sending to finish.";
+            using var sync = TryAcquireAccountLease(accountId, "sync") ?? throw new InvalidOperationException(busy);
+            using var send = TryAcquireSmtpLease(accountId) ?? throw new InvalidOperationException(busy);
+            string? previousHandle = null, stagedHandle = null;
+            await _dbGate.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                await using var transaction = await _db.Database.BeginTransactionAsync(ct).ConfigureAwait(false);
+                _db.ChangeTracker.Clear();
+                var record = await _db.Accounts.SingleOrDefaultAsync(a => a.Id == accountId, ct).ConfigureAwait(false);
+                if (record is null) return null;
+
+                var loginChanged = record.EmailAddress != email || (manual is not null &&
+                    (!string.Equals(record.ImapHost, manual.ImapHost, StringComparison.OrdinalIgnoreCase)
+                     || record.ImapPort != manual.ImapPort));
+                if (loginChanged)
+                {
+                    if (await _db.Messages.AnyAsync(m => m.AccountId == accountId, ct).ConfigureAwait(false)
+                        || await _db.PendingFlags.AnyAsync(p => p.AccountId == accountId, ct).ConfigureAwait(false)
+                        || await _db.Drafts.AnyAsync(d => d.AccountId == accountId, ct).ConfigureAwait(false)
+                        || await _db.OutboxItems.AnyAsync(o => o.AccountId == accountId, ct).ConfigureAwait(false))
+                        throw new InvalidOperationException(
+                            "Add a new Account for a different email address or IMAP server. This Account contains local mail.");
+
+                    // Discard only cached empty folder identities belonging to the old login.
+                    await _db.Mailboxes.Where(m => m.AccountId == accountId).ExecuteDeleteAsync(ct).ConfigureAwait(false);
+                }
+
+                // Keyring and SQLite commits cannot be atomic. A password for
+                // a different server must never overwrite the previous binding
+                // before the new endpoint is durably selected.
+                if (manual is not null && !string.IsNullOrWhiteSpace(manual.Password)
+                    && (loginChanged || record.SmtpPort != manual.SmtpPort
+                        || !string.Equals(record.SmtpHost, manual.SmtpHost, StringComparison.OrdinalIgnoreCase)))
+                {
+                    previousHandle = record.CredentialHandle;
+                    stagedHandle = $"account:{accountId:D}:credential:{Guid.NewGuid():N}";
+                    record.CredentialHandle = stagedHandle;
+                }
+
+                await update(record, ct).ConfigureAwait(false);
+                record.EmailAddress = email;
+                await _db.SaveChangesAsync(ct).ConfigureAwait(false);
+                await transaction.CommitAsync(ct).ConfigureAwait(false);
+                SetStatus(accountId, AccountStatus.Idle());
+                return ToInfo(record);
+            }
+            finally
+            {
+                string? obsolete = null;
+                try
+                {
+                    _db.ChangeTracker.Clear();
+                    if (stagedHandle is not null)
+                    {
+                        // Consult the store after transaction disposal even if
+                        // CommitAsync failed with an uncertain outcome.
+                        var active = await _db.Accounts.AsNoTracking().Where(a => a.Id == accountId)
+                            .Select(a => a.CredentialHandle).SingleOrDefaultAsync(CancellationToken.None)
+                            .ConfigureAwait(false);
+                        obsolete = active == stagedHandle ? previousHandle : stagedHandle;
+                    }
+                }
+                finally { _dbGate.Release(); }
+                if (obsolete is not null)
+                    await _secureStorage.DeleteSecretAsync(obsolete, CancellationToken.None).ConfigureAwait(false);
+            }
         }
+        finally { gate.Release(); }
     }
 
     /// <summary>
@@ -480,7 +525,7 @@ public sealed partial class MailtideApp : IAsyncDisposable
 
     /// <summary>
     /// Re-runs OAuth obtain for an OAuth Account, replaces the refresh secret under the same
-    /// CredentialHandle, and updates EmailAddress when the provider returns a different one.
+    /// CredentialHandle, and accepts a different EmailAddress only for an empty Account.
     /// Missing Account is a no-op (returns null), matching <see cref="RemoveAccountAsync"/>.
     /// </summary>
     public async Task<AccountInfo?> ReauthorizeAccountAsync(
@@ -529,42 +574,14 @@ public sealed partial class MailtideApp : IAsyncDisposable
                 $"OAuth provider mismatch: expected '{provider}', got '{authorization.Metadata.Provider}'.");
         }
 
-        await _dbGate.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
+        return await UpdateBindingAsync(accountId, authorization.EmailAddress, async (current, ct) =>
         {
-            record = await _db.Accounts
-                .SingleOrDefaultAsync(a => a.Id == accountId, cancellationToken)
+            if (current.CredentialKind != CredentialKind.OAuth || current.OAuthProvider != provider)
+                throw new InvalidOperationException($"Account '{accountId}' is not an OAuth Account.");
+
+            await _auth.StoreRefreshSecretAsync(current.CredentialHandle, authorization.RefreshSecret, ct)
                 .ConfigureAwait(false);
-
-            if (record is null)
-            {
-                return null;
-            }
-
-            if (record.CredentialKind != CredentialKind.OAuth
-                || record.OAuthProvider != provider)
-            {
-                throw new InvalidOperationException(
-                    $"Account '{accountId}' is not an OAuth Account.");
-            }
-
-            await _auth
-                .StoreRefreshSecretAsync(
-                    record.CredentialHandle,
-                    authorization.RefreshSecret,
-                    cancellationToken)
-                .ConfigureAwait(false);
-
-            record.EmailAddress = authorization.EmailAddress;
-
-            await _db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
-            SetStatus(accountId, AccountStatus.Idle());
-            return ToInfo(record);
-        }
-        finally
-        {
-            _dbGate.Release();
-        }
+        }, cancellationToken).ConfigureAwait(false);
     }
 
     public AccountStatus GetAccountStatus(Guid accountId)
@@ -581,7 +598,7 @@ public sealed partial class MailtideApp : IAsyncDisposable
     {
         lock (_foregroundGate)
         {
-            if (_foregroundCts is not null)
+            if (_foregroundCts is not null || _disposeTask is not null)
             {
                 return;
             }
@@ -1639,19 +1656,33 @@ public sealed partial class MailtideApp : IAsyncDisposable
         }
     }
 
-    public async ValueTask DisposeAsync()
+    public ValueTask DisposeAsync()
     {
+        lock (_foregroundGate)
+        {
+            return new ValueTask(_disposeTask ??= DisposeCoreAsync());
+        }
+    }
+
+    private async Task DisposeCoreAsync()
+    {
+        await _shutdown.CancelAsync().ConfigureAwait(false);
         await StopForegroundSyncAsync().ConfigureAwait(false);
+        // Manual commands also own leases. Let cancellation handlers finish
+        // persisting status and releasing the SQLite connection before closing it.
+        foreach (var gate in _accountWorkGates.Values)
+        {
+            await gate.WaitAsync().ConfigureAwait(false);
+            gate.Release();
+        }
         await _imapSessions.DisposeAsync().ConfigureAwait(false);
         await _dbGate.WaitAsync().ConfigureAwait(false);
-        try
-        {
-            await _db.DisposeAsync().ConfigureAwait(false);
-        }
+        try { await _db.DisposeAsync().ConfigureAwait(false); }
         finally
         {
             _dbGate.Release();
             _dbGate.Dispose();
+            _shutdown.Dispose();
         }
     }
 

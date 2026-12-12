@@ -5,6 +5,7 @@ using System.Text.Json;
 using Duende.IdentityModel.OidcClient.Browser;
 using Mailtide.Core;
 using Mailtide.Core.Auth;
+using Mailtide.Core.Imap;
 using Mailtide.Desktop.Host;
 
 namespace Mailtide.Desktop.Tests;
@@ -194,6 +195,63 @@ public sealed class DesktopOidcOAuthClientTests
                         "test-google-client"))));
     }
 
+    [TestMethod]
+    [DataRow("offline")]
+    [DataRow("timeout")]
+    [DataRow("unavailable")]
+    [DataRow("invalid_client")]
+    [DataRow("malformed")]
+    [DataRow("cancel")]
+    [DataRow("invalid_grant")]
+    public async Task Only_a_revoked_grant_removes_the_credential_during_sync(string failure)
+    {
+        using var fixture = new DesktopAppFixture();
+        var secret = Guid.NewGuid().ToString("N");
+        fixture.OAuth.AuthorizeResult = new("test@example.invalid", secret,
+            new(OAuthProvider.Google, GoogleMailPreset.Authority, "test-client"));
+        AccountInfo account;
+        await using (var seed = await fixture.OpenAppAsync())
+            account = await seed.AddGoogleAccountAsync("Synthetic");
+
+        using var stop = new CancellationTokenSource();
+        using var handler = new ScriptedOidcBackchannel(GoogleMailPreset.Authority,
+            "https://accounts.google.com/o/oauth2/v2/auth", "https://oauth2.googleapis.com/token",
+            "test@example.invalid", secret) { RefreshFailure = failure, Stop = stop };
+        var browser = new ScriptedBrowser();
+        var host = new DesktopOidcOAuthClient(new("test-client", "unused"), browser, handler);
+        await using (var app = await MailtideApp.OpenAsync(fixture.AppDataDirectory, fixture.SecureStorage,
+                         host, fixture.Imap, fixture.Smtp))
+        {
+            if (failure == "cancel")
+                await Assert.ThrowsAsync<OperationCanceledException>(() => app.SyncNowAsync(account.Id, stop.Token));
+            else
+            {
+                await app.SyncNowAsync(account.Id);
+                var status = app.GetAccountStatus(account.Id);
+                Assert.AreEqual(AccountSyncState.Error, status.State);
+                if (failure != "invalid_grant")
+                    Assert.IsTrue(await fixture.SecureStorage.RetrieveSecretAsync(account.CredentialHandle) == secret);
+                Assert.AreEqual(failure == "invalid_grant", status.RequiresSignIn);
+            }
+        }
+        Assert.IsFalse(browser.WasInvoked);
+        Assert.AreEqual(0, fixture.Imap.ConnectAttempts);
+        var stored = await fixture.SecureStorage.RetrieveSecretAsync(account.CredentialHandle);
+        if (failure == "invalid_grant")
+        {
+            Assert.IsNull(stored);
+            return;
+        }
+
+        Assert.IsTrue(stored == secret);
+        fixture.OAuth.RefreshResult = new("synthetic-access");
+        fixture.Imap.SeedMailboxes(new RemoteMailbox("INBOX", "INBOX", MailboxRole.Inbox) { UidValidity = 1 });
+        await using var recovered = await fixture.OpenAppAsync();
+        await recovered.SyncNowAsync(account.Id);
+        Assert.AreEqual(1, fixture.Imap.ConnectAttempts);
+        Assert.AreEqual(AccountSyncState.Idle, recovered.GetAccountStatus(account.Id).State);
+    }
+
     private sealed class ScriptedBrowser : IBrowser
     {
         public bool WasInvoked { get; private set; }
@@ -246,6 +304,8 @@ public sealed class DesktopOidcOAuthClientTests
         private readonly string? _accessTokenOnRefresh;
         private readonly string? _rotatedRefreshToken;
         private readonly bool _refreshFail;
+        public string? RefreshFailure { get; init; }
+        public CancellationTokenSource? Stop { get; init; }
 
         public ScriptedOidcBackchannel(
             string issuer,
@@ -305,7 +365,20 @@ public sealed class DesktopOidcOAuthClientTests
                 var form = ParseQuery(body.StartsWith('?') ? body : "?" + body);
                 if (string.Equals(form.Get("grant_type"), "refresh_token", StringComparison.Ordinal))
                 {
-                    if (_refreshFail)
+                    if (RefreshFailure == "offline") throw new HttpRequestException("Offline");
+                    if (RefreshFailure == "timeout") throw new TaskCanceledException("The connection timed out.");
+                    if (RefreshFailure == "cancel")
+                    {
+                        Stop!.Cancel();
+                        throw new OperationCanceledException(cancellationToken);
+                    }
+                    if (RefreshFailure == "unavailable")
+                        return Json(new { error = "temporarily_unavailable" }, HttpStatusCode.ServiceUnavailable);
+                    if (RefreshFailure == "invalid_client")
+                        return Json(new { error = "invalid_client" }, HttpStatusCode.BadRequest);
+                    if (RefreshFailure == "malformed")
+                        return Json(new { token_type = "Bearer" });
+                    if (_refreshFail || RefreshFailure == "invalid_grant")
                     {
                         return Json(
                             new { error = "invalid_grant", error_description = "refresh rejected" },

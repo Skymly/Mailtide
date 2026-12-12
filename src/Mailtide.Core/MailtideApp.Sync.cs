@@ -6,12 +6,23 @@ namespace Mailtide.Core;
 
 public sealed partial class MailtideApp
 {
-    public async Task SyncNowAsync(Guid accountId, CancellationToken cancellationToken = default)
+    public Task SyncNowAsync(Guid accountId, CancellationToken cancellationToken = default) =>
+        SyncAccountAsync(accountId, manual: true, cancellationToken);
+
+    private async Task SyncAccountAsync(Guid accountId, bool manual, CancellationToken cancellationToken)
     {
         var workGate = AccountWorkGate(accountId);
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(_shutdown.Token, cancellationToken);
+        cancellationToken = lifetime.Token;
         await workGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            using var lease = TryAcquireAccountLease(accountId, "sync");
+            if (lease is null)
+            {
+                SetStatus(accountId, AccountStatus.Error("This Account is busy in another window. Sync again later."));
+                return;
+            }
             var prepared = await TryPrepareImapAsync(
                     accountId,
                     reportStatus: true,
@@ -70,6 +81,17 @@ public sealed partial class MailtideApp
         {
             throw new InvalidOperationException(AuthenticationFailedMessage);
         }
+
+        // IDLE does not own the command lease. An empty Account can be
+        // rebound while a keyring unlock or an OAuth refresh is outstanding.
+        await _dbGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var current = await RequireAccountAsync(accountId, cancellationToken).ConfigureAwait(false);
+            if (ToImapEndpoint(current) != prepared.Value.Endpoint)
+                throw new InvalidOperationException("Account changed while starting IDLE.");
+        }
+        finally { _dbGate.Release(); }
 
         await UsingImapClientAsync(
                 prepared.Value.Endpoint,

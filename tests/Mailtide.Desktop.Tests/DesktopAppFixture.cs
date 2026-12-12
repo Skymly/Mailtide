@@ -64,7 +64,13 @@ internal sealed class FakeImapClientFactory : IImapClientFactory
 
     public Exception? FailWith { get; set; }
 
+    public int ConnectAttempts { get; private set; }
+
     public TaskCompletionSource? BlockConnectUntil { get; set; }
+
+    public Func<string, CancellationToken, Task<string?>>? MoveHook { get; set; }
+
+    public Func<string, CancellationToken, Task>? SeenHook { get; set; }
 
     public void SeedMailboxes(params RemoteMailbox[] mailboxes)
     {
@@ -89,6 +95,10 @@ internal sealed class FakeImapClientFactory : IImapClientFactory
             _factory = factory;
         }
 
+        public Task ConnectWithOAuthAsync(string host, int port, string username, string accessToken,
+            CancellationToken cancellationToken = default) =>
+            ConnectAndAuthenticateAsync(host, port, username, accessToken, cancellationToken);
+
         public async Task ConnectAndAuthenticateAsync(
             string host,
             int port,
@@ -96,6 +106,7 @@ internal sealed class FakeImapClientFactory : IImapClientFactory
             string password,
             CancellationToken cancellationToken = default)
         {
+            ++_factory.ConnectAttempts;
             if (_factory.BlockConnectUntil is not null)
             {
                 await _factory.BlockConnectUntil.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -117,6 +128,7 @@ internal sealed class FakeImapClientFactory : IImapClientFactory
             CancellationToken cancellationToken = default)
         {
             EnsureAuthenticated();
+            if (_factory.FailWith is { } failure) throw failure;
             return Task.FromResult<IReadOnlyList<RemoteMailbox>>(_factory._mailboxes.ToList());
         }
 
@@ -188,7 +200,7 @@ internal sealed class FakeImapClientFactory : IImapClientFactory
             string destinationMailboxPath,
             string remoteId,
             CancellationToken cancellationToken = default) =>
-            Task.FromResult<string?>(null);
+            _factory.MoveHook?.Invoke(remoteId, cancellationToken) ?? Task.FromResult<string?>(null);
 
         public Task<string> CopyAsync(
             string sourceMailboxPath,
@@ -199,19 +211,42 @@ internal sealed class FakeImapClientFactory : IImapClientFactory
 
         public Task<string> CreateMailboxAsync(
             string name,
-            CancellationToken cancellationToken = default) =>
-            Task.FromResult(name);
+            CancellationToken cancellationToken = default)
+        {
+            EnsureAuthenticated();
+            if (_factory.FailWith is { } failure) throw failure;
+            var path = name.Trim();
+            _factory._mailboxes.Add(new RemoteMailbox(path, path, null));
+            return Task.FromResult(path);
+        }
 
         public Task<string> RenameMailboxAsync(
             string mailboxPath,
             string newName,
-            CancellationToken cancellationToken = default) =>
-            Task.FromResult(newName);
+            CancellationToken cancellationToken = default)
+        {
+            EnsureAuthenticated();
+            if (_factory.FailWith is { } failure) throw failure;
+            var path = newName.Trim();
+            var index = _factory._mailboxes.FindIndex(m => m.Path == mailboxPath);
+            if (index < 0) throw new ImapProtocolException();
+            _factory._mailboxes[index] = _factory._mailboxes[index] with { Name = path, Path = path };
+            if (_factory._messagesByPath.Remove(mailboxPath, out var messages))
+                _factory._messagesByPath[path] = messages;
+            return Task.FromResult(path);
+        }
 
         public Task DeleteMailboxAsync(
             string mailboxPath,
-            CancellationToken cancellationToken = default) =>
-            Task.CompletedTask;
+            CancellationToken cancellationToken = default)
+        {
+            EnsureAuthenticated();
+            if (_factory.FailWith is { } failure) throw failure;
+            if (_factory._mailboxes.RemoveAll(m => m.Path == mailboxPath) == 0)
+                throw new ImapProtocolException();
+            _factory._messagesByPath.Remove(mailboxPath);
+            return Task.CompletedTask;
+        }
 
         public Task ExpungeAllAsync(
             string mailboxPath,
@@ -244,11 +279,7 @@ internal sealed class FakeImapClientFactory : IImapClientFactory
             string mailboxPath,
             string remoteId,
             CancellationToken cancellationToken = default)
-        {
-            _ = mailboxPath;
-            _ = remoteId;
-            return Task.CompletedTask;
-        }
+            => _factory.SeenHook?.Invoke(remoteId, cancellationToken) ?? Task.CompletedTask;
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
 
         private void EnsureAuthenticated()
@@ -280,6 +311,10 @@ internal sealed class FakeSmtpClientFactory : ISmtpClientFactory
         {
             _factory = factory;
         }
+
+        public Task ConnectWithOAuthAsync(string host, int port, string username, string accessToken,
+            CancellationToken cancellationToken = default) =>
+            ConnectAndAuthenticateAsync(host, port, username, accessToken, cancellationToken);
 
         public Task ConnectAndAuthenticateAsync(
             string host,
