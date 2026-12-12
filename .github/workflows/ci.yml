@@ -34,3 +34,21 @@ jobs:
 
       - name: Compile Android host
         run: ./build.sh CompileAndroid
+
+      - name: Build a standalone APK and verify SQLite provenance and alignment
+        run: |
+          dotnet build src/Mailtide.Android -c Debug -p:MailtideAndroidSmoke=true -warnaserror:XA4301,XA0141,NU1903
+          apk=src/Mailtide.Android/bin/Debug/net10.0-android/com.skymly.mailtide.smoke-Signed.apk
+          python3 tests/AndroidSmoke/check_apk.py "$apk"
+          echo "SMOKE_APK=$apk" >> "$GITHUB_ENV"
+
+      - name: Exercise two cold launches and background recovery on an isolated tablet
+        timeout-minutes: 15
+        run: |
+          sdkmanager "emulator" "system-images;android-34;google_apis;x86_64"
+          echo no | avdmanager create avd -n MailtideDelivery34 -k "system-images;android-34;google_apis;x86_64" -d medium_tablet
+          sudo chown "$(id -u)" /dev/kvm
+          adb start-server
+          "$ANDROID_HOME/emulator/emulator" -avd MailtideDelivery34 -port 5554 -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect -memory 3072 -cores 2 -no-metrics &
+          trap 'adb -s emulator-5554 emu kill || true' EXIT
+          python3 tests/AndroidSmoke/smoke.py "$SMOKE_APK" --serial emulator-5554

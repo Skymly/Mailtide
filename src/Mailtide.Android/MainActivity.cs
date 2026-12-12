@@ -43,11 +43,17 @@ public class MainActivity : AvaloniaMainActivity
     {
         base.OnResume();
         HostBootstrap.SetAppForeground?.Invoke(true);
+#if MAILTIDE_ANDROID_SMOKE
+        AndroidLaunchProbe.Resumed();
+#endif
     }
 
     protected override void OnPause()
     {
         HostBootstrap.SetAppForeground?.Invoke(false);
+#if MAILTIDE_ANDROID_SMOKE
+        AndroidLaunchProbe.Paused();
+#endif
         base.OnPause();
     }
 
