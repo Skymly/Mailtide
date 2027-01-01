@@ -22,7 +22,7 @@ if ($Compare) {
     foreach ($file in @(
         "$core/SyncScaleBenchmark.cs", "$core/LoopbackImapBenchmark.cs",
         "$core/Protocol/LoopbackImapServer.cs", "$core/Protocol/LoopbackImapServer.Sync.cs",
-        "$core/Protocol/LoopbackServerAuthentication.cs",
+        "$core/Protocol/LoopbackImapServer.Schedule.cs", "$core/Protocol/LoopbackServerAuthentication.cs",
         "$desktop/SearchScaleTests.cs", "$desktop/ShellHost.cs"
     )) {
         Copy-Item -LiteralPath (Join-Path $root $file) -Destination (Join-Path $base $file)
