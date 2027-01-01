@@ -48,10 +48,11 @@ jobs:
       - name: Exercise two cold launches and background recovery on an isolated tablet
         timeout-minutes: 15
         run: |
+          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$PATH"
           sdkmanager "emulator" "system-images;android-34;google_apis;x86_64"
           echo no | avdmanager create avd -n MailtideDelivery34 -k "system-images;android-34;google_apis;x86_64" -d medium_tablet
           sudo chown "$(id -u)" /dev/kvm
           adb start-server
-          "$ANDROID_HOME/emulator/emulator" -avd MailtideDelivery34 -port 5554 -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect -memory 3072 -cores 2 -no-metrics &
+          "$ANDROID_HOME/emulator/emulator" -avd MailtideDelivery34 -port 5554 -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader -memory 3072 -cores 2 -no-metrics &
           trap 'adb -s emulator-5554 emu kill || true' EXIT
           python3 tests/AndroidSmoke/smoke.py "$SMOKE_APK" --serial emulator-5554
