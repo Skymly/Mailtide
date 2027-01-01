@@ -9,8 +9,7 @@ public sealed partial class MailtideApp
 {
     private readonly record struct MailboxLifecyclePrep(
         MailboxInfo? Unchanged,
-        AccountImapEndpoint Endpoint,
-        string? Secret);
+        AccountImapEndpoint Endpoint);
 
     public async Task<MailboxInfo> CreateMailboxAsync(
         Guid accountId,
@@ -19,7 +18,7 @@ public sealed partial class MailtideApp
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(name);
         name = name.Trim();
-        uint epoch = 0;
+        RemoteMailbox created = null!;
 
         return await WithMailboxLifecycleAsync(
                 accountId,
@@ -28,13 +27,12 @@ public sealed partial class MailtideApp
                     var account = await RequireAccountAsync(accountId, ct).ConfigureAwait(false);
                     await EnsureMailboxNameAvailableAsync(accountId, name, exceptMailboxId: null, ct)
                         .ConfigureAwait(false);
-                    var (endpoint, secret) = await BindImapEndpointAsync(account, ct).ConfigureAwait(false);
-                    return new MailboxLifecyclePrep(Unchanged: null, endpoint, secret);
+                    return new MailboxLifecyclePrep(Unchanged: null, ToImapEndpoint(account));
                 },
                 async (client, ct) =>
                 {
                     var path = await client.CreateMailboxAsync(name, ct).ConfigureAwait(false);
-                    epoch = (await client.RequireMailboxIdentityAsync(path, null, ct).ConfigureAwait(false)).UidValidity;
+                    created = await client.RequireMailboxIdentityAsync(path, null, ct).ConfigureAwait(false);
                     return path;
                 },
                 async (path, _, ct) =>
@@ -45,8 +43,8 @@ public sealed partial class MailtideApp
                         AccountId = accountId,
                         Name = name,
                         Path = path,
-                        Role = null,
-                        UidValidity = epoch,
+                        Role = created.Role,
+                        UidValidity = created.UidValidity,
                     };
                     _db.Mailboxes.Add(record);
                     await _db.SaveChangesAsync(ct).ConfigureAwait(false);
@@ -56,14 +54,20 @@ public sealed partial class MailtideApp
             .ConfigureAwait(false);
     }
 
-    public async Task<MailboxInfo> RenameMailboxAsync(
-        Guid accountId,
-        Guid mailboxId,
-        string newName,
-        CancellationToken cancellationToken = default)
+    public Task<MailboxInfo> RenameMailboxAsync(Guid accountId, Guid mailboxId, string newName,
+        CancellationToken cancellationToken = default) =>
+        RenameMailboxCoreAsync(accountId, mailboxId, newName, null, cancellationToken);
+
+    public Task<MailboxInfo> RenameMailboxAsync(MailboxInfo observed, string newName,
+        CancellationToken cancellationToken = default) =>
+        RenameMailboxCoreAsync(observed.AccountId, observed.Id, newName, observed, cancellationToken);
+
+    private async Task<MailboxInfo> RenameMailboxCoreAsync(Guid accountId, Guid mailboxId, string newName,
+        MailboxInfo? observed, CancellationToken cancellationToken)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(newName);
         newName = newName.Trim();
+        RemoteMailbox renamed = null!;
         MailboxRecord previous = null!;
 
         return await WithMailboxLifecycleAsync(
@@ -72,21 +76,27 @@ public sealed partial class MailtideApp
                 {
                     var account = await RequireAccountAsync(accountId, ct).ConfigureAwait(false);
                     var mailbox = await RequireMailboxAsync(accountId, mailboxId, ct).ConfigureAwait(false);
+                    CheckObservedMailbox(mailbox, observed);
                     if (mailbox.Name == newName)
                     {
-                        return new MailboxLifecyclePrep(ToMailboxInfo(mailbox), default, null);
+                        return new MailboxLifecyclePrep(ToMailboxInfo(mailbox), default);
                     }
 
                     await EnsureMailboxNameAvailableAsync(accountId, newName, mailboxId, ct)
                         .ConfigureAwait(false);
-                    var (endpoint, secret) = await BindImapEndpointAsync(account, ct).ConfigureAwait(false);
                     previous = mailbox;
-                    return new MailboxLifecyclePrep(Unchanged: null, endpoint, secret);
+                    return new MailboxLifecyclePrep(Unchanged: null, ToImapEndpoint(account));
                 },
                 async (client, ct) =>
                 {
-                    await client.RequireMailboxIdentityAsync(previous.Path, previous.UidValidity, ct).ConfigureAwait(false);
-                    return await client.RenameMailboxAsync(previous.Path, newName, ct).ConfigureAwait(false);
+                    var current = await client.RequireMailboxIdentityAsync(previous.Path, previous.UidValidity, ct)
+                        .ConfigureAwait(false);
+                    if (current.Role != previous.Role)
+                        throw new ImapProtocolException("Mailbox role changed. Sync before retrying.");
+                    var path = await client.RenameMailboxAsync(previous.Path, newName, ct).ConfigureAwait(false);
+                    renamed = await client.RequireMailboxIdentityAsync(path, previous.UidValidity, CancellationToken.None)
+                        .ConfigureAwait(false);
+                    return path;
                 },
                 async (path, _, ct) =>
                 {
@@ -96,6 +106,7 @@ public sealed partial class MailtideApp
                         .ConfigureAwait(false);
                     record.Name = newName;
                     record.Path = path;
+                    record.Role = renamed.Role;
                     await _db.SaveChangesAsync(ct).ConfigureAwait(false);
                     return ToMailboxInfo(record);
                 },
@@ -103,10 +114,14 @@ public sealed partial class MailtideApp
             .ConfigureAwait(false);
     }
 
-    public async Task DeleteMailboxAsync(
-        Guid accountId,
-        Guid mailboxId,
-        CancellationToken cancellationToken = default)
+    public Task DeleteMailboxAsync(Guid accountId, Guid mailboxId, CancellationToken cancellationToken = default) =>
+        DeleteMailboxCoreAsync(accountId, mailboxId, null, cancellationToken);
+
+    public Task DeleteMailboxAsync(MailboxInfo observed, CancellationToken cancellationToken = default) =>
+        DeleteMailboxCoreAsync(observed.AccountId, observed.Id, observed, cancellationToken);
+
+    private async Task DeleteMailboxCoreAsync(Guid accountId, Guid mailboxId, MailboxInfo? observed,
+        CancellationToken cancellationToken)
     {
         MailboxRecord previous = null!;
         await WithMailboxLifecycleAsync(
@@ -115,6 +130,7 @@ public sealed partial class MailtideApp
                 {
                     var account = await RequireAccountAsync(accountId, ct).ConfigureAwait(false);
                     var mailbox = await RequireMailboxAsync(accountId, mailboxId, ct).ConfigureAwait(false);
+                    CheckObservedMailbox(mailbox, observed);
                     if (mailbox.Role is MailboxRole.Inbox
                         or MailboxRole.Sent
                         or MailboxRole.Drafts
@@ -125,9 +141,8 @@ public sealed partial class MailtideApp
                             $"Cannot delete a Mailbox with role '{mailbox.Role}'.");
                     }
 
-                    var (endpoint, secret) = await BindImapEndpointAsync(account, ct).ConfigureAwait(false);
                     previous = mailbox;
-                    return new MailboxLifecyclePrep(Unchanged: null, endpoint, secret);
+                    return new MailboxLifecyclePrep(Unchanged: null, ToImapEndpoint(account));
                 },
                 async (client, ct) =>
                 {
@@ -136,6 +151,9 @@ public sealed partial class MailtideApp
                     if (current.Role != previous.Role)
                         throw new ImapProtocolException("Mailbox role changed. Sync before retrying.");
                     await client.DeleteMailboxAsync(previous.Path, ct).ConfigureAwait(false);
+                    var remaining = await client.ListMailboxesAsync(CancellationToken.None).ConfigureAwait(false);
+                    if (remaining.Any(b => b.Path == previous.Path))
+                        throw new ImapProtocolException("Could not confirm Mailbox deletion. Sync before retrying.");
                     return previous.Path;
                 },
                 async (_, journal, ct) =>
@@ -183,11 +201,11 @@ public sealed partial class MailtideApp
 
             var remotePath = string.Empty;
             await UsingAuthenticatedImapAsync(
+                    accountId,
                     prep.Endpoint,
-                    prep.Secret,
-                    async client =>
+                    async (client, command) =>
                     {
-                        remotePath = await applyRemote(client, cancellationToken).ConfigureAwait(false);
+                        remotePath = await applyRemote(client, command).ConfigureAwait(false);
                     },
                     cancellationToken)
                 .ConfigureAwait(false);
@@ -238,5 +256,14 @@ public sealed partial class MailtideApp
     }
 
     private static MailboxInfo ToMailboxInfo(MailboxRecord record) =>
-        new(record.Id, record.AccountId, record.Name, record.Path, record.Role);
+        new(record.Id, record.AccountId, record.Name, record.Path, record.Role) { UidValidity = record.UidValidity };
+
+    // A second process may have completed a sync while a menu or confirmation
+    // was visible. The local Id alone can survive a path's UIDVALIDITY change.
+    private static void CheckObservedMailbox(MailboxRecord current, MailboxInfo? observed)
+    {
+        if (observed != null && (current.Id != observed.Id || current.AccountId != observed.AccountId
+            || current.Path != observed.Path || current.UidValidity != observed.UidValidity || current.Role != observed.Role))
+            throw new InvalidOperationException("Mailbox changed. Sync and review the selection before retrying.");
+    }
 }

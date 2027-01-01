@@ -7,6 +7,9 @@ namespace Mailtide.Core.Tests;
 public sealed class ForegroundSyncTests
 {
     [TestMethod]
+    // Exercise the real periodic timer and IDLE retry without other tests
+    // occupying the thread pool. Keep both original timeout budgets.
+    [DoNotParallelize]
     public async Task Transport_timeout_does_not_cancel_the_periodic_or_IDLE_loop()
     {
         using var f = new CoreAppFixture();

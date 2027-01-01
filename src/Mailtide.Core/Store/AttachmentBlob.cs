@@ -23,10 +23,14 @@ internal static class AttachmentBlob
         return false;
     }
 
-    internal static string ResolvePath(string appDataDirectory, Guid accountId, string relativePath) =>
-        TryParsePath(accountId, relativePath, out var id)
-            ? Path.Combine(appDataDirectory, RelativePath(accountId, id))
-            : throw new InvalidDataException("Invalid attachment location.");
+    internal static string ResolvePath(string appDataDirectory, Guid accountId, string relativePath)
+    {
+        if (!TryParsePath(accountId, relativePath, out var id))
+            throw new InvalidDataException("Invalid attachment location.");
+        var path = Path.Combine(AccountPartition.BlobDirectory(appDataDirectory, accountId), id.ToString("D"));
+        AccountPartition.RequireUnlinked(path);
+        return path;
+    }
 
     internal static async Task<AttachmentRecord> StoreAsync(
         Guid accountId,
@@ -41,21 +45,8 @@ internal static class AttachmentBlob
 
         var attachmentId = allocatedId ?? Guid.NewGuid();
         var blobRelativePath = RelativePath(accountId, attachmentId);
-        var absolutePath = Path.Combine(appDataDirectory, blobRelativePath);
-        bool wrote;
-        try
-        {
-            wrote = await TryWriteAsync(remote, absolutePath, cancellationToken).ConfigureAwait(false);
-        }
-        catch
-        {
-            // The caller cannot track this unique path for rollback until StoreAsync returns.
-            if (File.Exists(absolutePath))
-            {
-                File.Delete(absolutePath);
-            }
-            throw;
-        }
+        var absolutePath = ResolvePath(appDataDirectory, accountId, blobRelativePath);
+        var wrote = await TryWriteAsync(remote, absolutePath, cancellationToken).ConfigureAwait(false);
         return new AttachmentRecord
         {
             Id = attachmentId,
@@ -67,18 +58,6 @@ internal static class AttachmentBlob
             ContentId = remote.ContentId,
             ContentOmitted = !wrote,
         };
-    }
-
-    internal static void DeleteFiles(string appDataDirectory, IEnumerable<string> relativePaths)
-    {
-        foreach (var path in relativePaths)
-        {
-            var absolutePath = Path.Combine(appDataDirectory, path);
-            if (File.Exists(absolutePath))
-            {
-                File.Delete(absolutePath);
-            }
-        }
     }
 
     internal static async Task<bool> TryWriteAsync(
@@ -94,50 +73,42 @@ internal static class AttachmentBlob
             return false;
         }
 
-        var directory = Path.GetDirectoryName(absolutePath);
-        if (!string.IsNullOrEmpty(directory))
+        // Only AccountPartition may create directories for existing Accounts.
+        // If removal has won since then, the write must fail without reviving it.
+        // Only a successful CreateNew gives this call ownership of the file.
+        var file = new FileStream(absolutePath, FileMode.CreateNew, FileAccess.Write,
+            FileShare.None, bufferSize: 81920, FileOptions.Asynchronous);
+        var keep = false;
+        try
         {
-            Directory.CreateDirectory(directory);
-        }
-
-        if (attachment.WriteContentAsync is not null)
-        {
-            var omitted = false;
-            await using (var file = new FileStream(
-                absolutePath,
-                FileMode.Create,
-                FileAccess.Write,
-                FileShare.None,
-                bufferSize: 81920,
-                FileOptions.Asynchronous))
+            await using (file.ConfigureAwait(false))
             {
-                var bounded = new BoundedWriteStream(file, AttachmentBlobLimits.MaxDecodedBytes);
-                try
+                if (attachment.WriteContentAsync is null)
                 {
-                    await attachment.WriteContentAsync(bounded, cancellationToken).ConfigureAwait(false);
+                    await file.WriteAsync(attachment.Content, cancellationToken).ConfigureAwait(false);
                 }
-                catch (Exception ex) when (IsDecodeLimit(ex))
+                else
                 {
-                    omitted = true;
-                }
+                    var bounded = new BoundedWriteStream(file, AttachmentBlobLimits.MaxDecodedBytes);
+                    try
+                    {
+                        await attachment.WriteContentAsync(bounded, cancellationToken).ConfigureAwait(false);
+                    }
+                    catch (Exception ex) when (IsDecodeLimit(ex))
+                    {
+                        return false;
+                    }
 
-                if (bounded.Exceeded)
-                {
-                    omitted = true;
+                    if (bounded.Exceeded) return false;
                 }
             }
-
-            if (omitted && File.Exists(absolutePath))
-            {
-                File.Delete(absolutePath);
-            }
-
-            return !omitted;
+            keep = true;
+            return true;
         }
-
-        await File.WriteAllBytesAsync(absolutePath, attachment.Content, cancellationToken)
-            .ConfigureAwait(false);
-        return true;
+        finally
+        {
+            if (!keep) File.Delete(absolutePath);
+        }
     }
 
     private static bool ShouldOmitWithoutWriting(RemoteAttachment attachment)

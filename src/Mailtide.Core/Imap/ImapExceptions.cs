@@ -42,8 +42,15 @@ public sealed class ImapProtocolException : Exception
     }
 }
 
-internal sealed class FlagRejectedException : Exception;
+internal sealed class FlagRejectedException(bool identityChanged = false) : Exception
+{
+    internal bool IdentityChanged { get; } = identityChanged;
+}
 
 /// <summary>MOVE may have run. Do not issue another MOVE until the Account has been reconciled.</summary>
 public sealed class MoveUnconfirmedException(Exception innerException)
     : Exception("Move could not be confirmed. Sync and check both Mailboxes before retrying.", innerException);
+
+/// <summary>COPY may have run. The source UID can remain valid even after success.</summary>
+public sealed class CopyUnconfirmedException(Exception innerException)
+    : Exception("Copy could not be confirmed. Sync and check both Mailboxes before retrying.", innerException);

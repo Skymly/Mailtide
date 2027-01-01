@@ -1,3 +1,5 @@
+using Mailtide.Core.Store;
+
 namespace Mailtide.Core;
 
 public sealed partial class MailtideApp
@@ -7,6 +9,7 @@ public sealed partial class MailtideApp
     // Do not unlink a reusable lock on release, which could split ownership.
     internal static FileStream? TryAcquireLease(string path, FileOptions options = FileOptions.None)
     {
+        AccountPartition.RequireUnlinked(path);
         try
         {
             return new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None, 1, options);
@@ -16,6 +19,27 @@ public sealed partial class MailtideApp
             // Sharing violation on Windows, EAGAIN/EWOULDBLOCK on Unix.
             return null;
         }
+    }
+
+    // Only ever read or write while owning the exclusive handle. The marker
+    // distinguishes two grants even if the provider returned identical bytes.
+    // It is random, independent of any credential and never sent off device.
+    internal static Guid RenewGeneration(FileStream lease)
+    {
+        var generation = Guid.NewGuid();
+        lease.Position = 0;
+        lease.Write(generation.ToByteArray());
+        lease.Flush();
+        return generation;
+    }
+
+    internal static Guid ReadGeneration(FileStream lease)
+    {
+        if (lease.Length == 0) return Guid.Empty;
+        Span<byte> bytes = stackalloc byte[16];
+        lease.Position = 0;
+        lease.ReadExactly(bytes);
+        return new Guid(bytes);
     }
 
     private static async Task<FileStream> AcquireStartupLeaseAsync(string directory, CancellationToken ct)

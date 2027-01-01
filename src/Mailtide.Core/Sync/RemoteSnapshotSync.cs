@@ -65,6 +65,22 @@ internal sealed class RemoteSnapshotSync(MailtideDbContext db, string root, Sema
             await SyncMailboxAsync(accountId, name, local, box, client, notify, progress, ct).ConfigureAwait(false);
         }
 
+        // A successful LIST has no advertised count. Before dropping an
+        // entire offline mailbox (including unsent flags), corroborate a
+        // disappearance with a fresh listing. Ordering is not significant.
+        if (existing.Count != 0)
+        {
+            var confirmed = await client.ListMailboxesAsync(ct).ConfigureAwait(false);
+            if (confirmed.Count != remote.Count || !remote.ToHashSet().SetEquals(confirmed))
+                throw new ImapProtocolException("Mailbox list changed during sync.");
+            if (client is IMailboxPresenceProbe probe)
+            {
+                foreach (var path in existing.Keys)
+                    if (await probe.CanStillReadMailboxAsync(path, ct).ConfigureAwait(false))
+                        throw new ImapProtocolException("A mailbox is missing from the server listing.");
+            }
+        }
+
         // No mailbox removal on partial LIST/FETCH, cancellation or failed body/index writes.
         foreach (var missing in existing.Values)
         {
@@ -73,9 +89,10 @@ internal sealed class RemoteSnapshotSync(MailtideDbContext db, string root, Sema
             await DeletePagesAsync(accountId, missing.Id, ids, ct).ConfigureAwait(false);
             await CommitAsync(accountId, new(root, accountId), async _ =>
             {
-                await db.Mailboxes.Where(b => b.Id == missing.Id && b.AccountId == accountId
+                var removed = await db.Mailboxes.Where(b => b.Id == missing.Id && b.AccountId == accountId
                         && !db.Messages.Any(m => m.MailboxId == b.Id))
                     .ExecuteDeleteAsync(ct).ConfigureAwait(false);
+                if (removed != 1) throw new InvalidDataException("Mailbox cleanup was incomplete.");
             }, ct).ConfigureAwait(false);
         }
     }
@@ -94,10 +111,13 @@ internal sealed class RemoteSnapshotSync(MailtideDbContext db, string root, Sema
                 .Select(m => new Header(m.Id, m.RemoteId, m.Subject, m.FromAddress, m.ReceivedAt,
                     m.IsRead, m.IsFlagged, m.SizeBytes))
                 .ToDictionaryAsync(h => h.RemoteId, ct), ct).ConfigureAwait(false);
-        bool invalidate = remaining.Count > 0 && (remote.UidValidity == 0 || box.UidValidity != remote.UidValidity);
+        // The previous epoch can still be durable after the last cleanup page
+        // committed. An empty cache does not mean the new import completed.
+        bool newEpoch = remote.UidValidity == 0 || box.UidValidity != remote.UidValidity;
+        bool invalidate = remaining.Count > 0 && newEpoch;
         bool initialize = local is null || invalidate || box.Name != remote.Name || box.Role != remote.Role
             || box.UidValidity != remote.UidValidity;
-        bool announce = !box.InitialSyncPending && !invalidate && remote.Role == MailboxRole.Inbox;
+        bool announce = !box.InitialSyncPending && !newEpoch && remote.Role == MailboxRole.Inbox;
         var seen = new HashSet<string>(StringComparer.Ordinal);
         var obsolete = invalidate ? remaining.Values.Select(h => h.Id).ToArray() : [];
         if (invalidate) remaining.Clear();
@@ -109,16 +129,27 @@ internal sealed class RemoteSnapshotSync(MailtideDbContext db, string root, Sema
             {
                 // Old bodies remain available offline until the entire new epoch is
                 // enumerated. Retire their UID bindings before accepting any reused UID.
-                await db.Database.ExecuteSqlInterpolatedAsync(
+                var retired = await db.Database.ExecuteSqlInterpolatedAsync(
                     $"UPDATE Messages SET RemoteId='moved:' || Id WHERE MailboxId={box.Id}", ct).ConfigureAwait(false);
-                box.InitialSyncPending = true;
+                // Already detached rows keep the same RemoteId, so the UPDATE
+                // trigger does not retire edits made since an interrupted import.
+                await db.PendingFlags.Where(p => p.AccountId == accountId && p.MailboxId == box.Id && p.Rejected)
+                    .ExecuteDeleteAsync(ct).ConfigureAwait(false);
+                if (retired != obsolete.Length || await db.PendingFlags.AnyAsync(p => p.MailboxId == box.Id, ct)
+                        .ConfigureAwait(false))
+                    throw new InvalidDataException("Previous mailbox identities were not retired.");
             }
+            if (newEpoch) box.InitialSyncPending = true;
             box.Name = remote.Name;
             box.Role = remote.Role;
             box.UidValidity = remote.UidValidity;
             if (local is null) db.Mailboxes.Add(box);
             else db.Mailboxes.Update(box);
             await db.SaveChangesAsync(ct).ConfigureAwait(false);
+            if (!await db.Mailboxes.AnyAsync(b => b.Id == box.Id && b.AccountId == accountId
+                    && b.UidValidity == remote.UidValidity && b.InitialSyncPending == box.InitialSyncPending, ct)
+                    .ConfigureAwait(false))
+                throw new InvalidDataException("Mailbox identity was not stored.");
             initialize = false;
         }
 
@@ -160,6 +191,7 @@ internal sealed class RemoteSnapshotSync(MailtideDbContext db, string root, Sema
                     {
                         db.Attachments.AddRange(attachments);
                         await db.SaveChangesAsync(ct).ConfigureAwait(false);
+                        await VerifyAttachmentsAsync(accountId, attachments, ct).ConfigureAwait(false);
                     }
                 }, ct).ConfigureAwait(false);
 
@@ -170,8 +202,11 @@ internal sealed class RemoteSnapshotSync(MailtideDbContext db, string root, Sema
             }
         }
 
-        // Normal enumeration is the deletion barrier. Only delete IDs from the
-        // original local manifest, never a row concurrently created by another writer.
+        // Only corroborate destructive snapshots. Unchanged sync needs no extra request.
+        if (obsolete.Length != 0 || remaining.Count != 0)
+            await client.ConfirmManifestAsync(remote, seen, ct).ConfigureAwait(false);
+
+        // Delete only IDs from the original local manifest, never a concurrent insert.
         await DeletePagesAsync(accountId, box.Id, obsolete.Concat(remaining.Values.Select(h => h.Id)), ct)
             .ConfigureAwait(false);
         if (initialize || box.InitialSyncPending)
@@ -184,8 +219,11 @@ internal sealed class RemoteSnapshotSync(MailtideDbContext db, string root, Sema
                 if (initialize && seen.Count == 0) invalidate = false;
                 await InitializeAsync().ConfigureAwait(false);
                 if (box.InitialSyncPending)
-                    await db.Mailboxes.Where(b => b.Id == box.Id)
+                {
+                    var updated = await db.Mailboxes.Where(b => b.Id == box.Id && b.AccountId == accountId)
                         .ExecuteUpdateAsync(s => s.SetProperty(b => b.InitialSyncPending, false), ct).ConfigureAwait(false);
+                    if (updated != 1) throw new InvalidDataException("Initial mailbox sync was not recorded.");
+                }
             }, ct).ConfigureAwait(false);
         }
         progress(new(accountId, box.Id, seen.Count, true));
@@ -240,6 +278,7 @@ internal sealed class RemoteSnapshotSync(MailtideDbContext db, string root, Sema
             Id = Guid.NewGuid(), AccountId = box.AccountId, MailboxId = box.Id, RemoteId = m.RemoteId,
             Subject = m.Subject, FromAddress = m.FromAddress, ReceivedAt = m.ReceivedAt,
             IsRead = s.IsRead, IsFlagged = s.IsFlagged, BodyText = m.BodyText, BodyHtml = m.BodyHtml,
+            BodyFetched = m.BodyFetched || m.BodyText.Length > 0 || !string.IsNullOrEmpty(m.BodyHtml),
             PreviewText = MessagePreview.FromBody(m.BodyText, m.BodyHtml), InternetMessageId = m.InternetMessageId,
             ReferencesJson = PackedStringList.Encode(m.References), ToAddresses = PackedStringList.Encode(m.ToAddresses),
             CcAddresses = PackedStringList.Encode(m.CcAddresses), BccAddresses = PackedStringList.Encode(m.BccAddresses),
@@ -256,6 +295,9 @@ internal sealed class RemoteSnapshotSync(MailtideDbContext db, string root, Sema
         var result = new List<AttachmentRecord>(plan.Count);
         try
         {
+            if (plan.Count > 0 && !await AccountPartition.EnsureBlobsAsync(root, plan[0].Message.AccountId, db, gate, ct)
+                    .ConfigureAwait(false))
+                throw new AccountRemovedException();
             foreach (var item in plan)
                 result.Add(await AttachmentBlob.StoreAsync(item.Message.AccountId, item.Message.Id, item.Part,
                     root, ct, item.Id).ConfigureAwait(false));
@@ -278,24 +320,52 @@ internal sealed class RemoteSnapshotSync(MailtideDbContext db, string root, Sema
         {
             bool read = pending.GetValueOrDefault((old.Id, false))?.Value ?? s.IsRead;
             bool star = pending.GetValueOrDefault((old.Id, true))?.Value ?? s.IsFlagged;
-            await db.Messages.Where(m => m.Id == old.Id).ExecuteUpdateAsync(setters => setters
+            var applied = await db.Messages.Where(m => m.Id == old.Id && m.MailboxId == box.Id
+                && m.AccountId == box.AccountId && m.RemoteId == old.RemoteId).ExecuteUpdateAsync(setters => setters
                 .SetProperty(m => m.IsRead, read).SetProperty(m => m.IsFlagged, star)
                 .SetProperty(m => m.Subject, s.Subject).SetProperty(m => m.FromAddress, s.FromAddress)
                 .SetProperty(m => m.ReceivedAt, s.ReceivedAt).SetProperty(m => m.SizeBytes, s.SizeBytes), ct)
                 .ConfigureAwait(false);
+            if (applied != 1) throw new InvalidDataException("Message summary was not updated.");
             if (old.Subject != s.Subject || old.From != s.FromAddress)
                 await MessageSearchIndex.UpdateEnvelopeAsync(db, old.Id, s.Subject, s.FromAddress, ct).ConfigureAwait(false);
         }
     }
 
+    internal async Task VerifyAttachmentsAsync(Guid accountId, IEnumerable<AttachmentRecord> attachments,
+        CancellationToken ct)
+    {
+        foreach (var page in attachments.Select(a => a.Id).Chunk(256))
+            if (await db.Attachments.CountAsync(a => a.AccountId == accountId && page.Contains(a.Id), ct)
+                    .ConfigureAwait(false) != page.Length)
+                throw new InvalidDataException("Message attachments were not stored.");
+    }
+
     internal async Task DeleteAsync(Guid accountId, IQueryable<MessageRecord> messages, SyncBlobJournal journal, CancellationToken ct)
     {
         var ids = messages.Select(m => m.Id);
+        var targets = await ids.ToArrayAsync(ct).ConfigureAwait(false);
+        if (targets.Length == 0) return;
         var attachments = db.Attachments.Where(a => a.AccountId == accountId && ids.Contains(a.MessageId));
         journal.Retire(await attachments.Where(a => !a.ContentOmitted)
             .Select(a => a.BlobRelativePath).ToListAsync(ct).ConfigureAwait(false));
         await attachments.ExecuteDeleteAsync(ct).ConfigureAwait(false);
-        await messages.ExecuteDeleteAsync(ct).ConfigureAwait(false);
+        if (await attachments.AnyAsync(ct).ConfigureAwait(false)
+            || await messages.ExecuteDeleteAsync(ct).ConfigureAwait(false) != targets.Length)
+            throw new InvalidDataException("Message cleanup was incomplete.");
+
+        // Verify the rows retired by SQLite triggers as part of this same
+        // transaction. After DELETE the original query can no longer find them.
+        foreach (var page in targets.Chunk(1024))
+        {
+            var packed = PackedStringList.Encode(page.Select(id => id.ToString("D").ToUpperInvariant()).ToArray());
+            if (await db.Database.SqlQuery<int>($"""
+                SELECT 1 AS Value FROM json_each({packed}) AS t
+                WHERE EXISTS(SELECT 1 FROM PendingFlags WHERE MessageId=t.value)
+                   OR EXISTS(SELECT 1 FROM MessageSearchKeys WHERE MessageId=t.value)
+                """).AnyAsync(ct).ConfigureAwait(false))
+                throw new InvalidDataException("Message indexes or pending flags survived deletion.");
+        }
     }
 
     private async Task<T> ReadAsync<T>(Func<Task<T>> read, CancellationToken ct)
@@ -305,41 +375,14 @@ internal sealed class RemoteSnapshotSync(MailtideDbContext db, string root, Sema
         finally { gate.Release(); }
     }
 
-    internal async Task CommitAsync(Guid accountId, SyncBlobJournal journal, Func<SyncBlobJournal, Task> apply,
-        CancellationToken ct)
-    {
-        using (journal)
+    internal Task CommitAsync(Guid accountId, SyncBlobJournal journal, Func<SyncBlobJournal, Task> apply,
+        CancellationToken ct) =>
+        journal.CommitAsync(db, gate, async files =>
         {
-            bool committing = false;
-            try
-            {
-                await gate.WaitAsync(ct).ConfigureAwait(false);
-                try
-                {
-                    await using var tx = await db.Database.BeginTransactionAsync(ct).ConfigureAwait(false);
-                    if (!await db.Accounts.AnyAsync(a => a.Id == accountId, ct).ConfigureAwait(false))
-                        throw new AccountRemovedException();
-                    await apply(journal).ConfigureAwait(false);
-                    journal.Flush();
-                    ct.ThrowIfCancellationRequested();
-                    committing = true;
-                    await tx.CommitAsync(CancellationToken.None).ConfigureAwait(false);
-                }
-                finally
-                {
-                    db.ChangeTracker.Clear();
-                    gate.Release();
-                }
-            }
-            catch
-            {
-                // Ambiguous commit outcome: defer to recovery rather than deleting a live blob.
-                if (!committing) journal.Finish(false);
-                throw;
-            }
-            journal.Finish(true);
-        }
-    }
+            if (!await db.Accounts.AnyAsync(a => a.Id == accountId, ct).ConfigureAwait(false))
+                throw new AccountRemovedException();
+            await apply(files).ConfigureAwait(false);
+        }, ct);
 
     internal sealed class AccountRemovedException : Exception;
 }

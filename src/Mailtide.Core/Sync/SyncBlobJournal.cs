@@ -27,7 +27,9 @@ internal sealed class SyncBlobJournal : IDisposable
 
     public Guid Allocate()
     {
-        var id = Guid.NewGuid();
+        Guid id;
+        do { id = Guid.NewGuid(); }
+        while (File.Exists(AttachmentBlob.ResolvePath(_root, _account, RelativePath(id))));
         _created.Add(id);
         return id;
     }
@@ -53,13 +55,74 @@ internal sealed class SyncBlobJournal : IDisposable
         _stream.Flush(flushToDisk: true);
     }
 
+    // Own the transaction and its candidate files together. An unknown commit
+    // leaves a flushed journal for the next open to reconcile against live rows.
+    public async Task CommitAsync(MailtideDbContext db, SemaphoreSlim gate,
+        Func<SyncBlobJournal, Task> apply, CancellationToken ct)
+    {
+        using (this)
+        {
+            bool committing = false;
+            try
+            {
+                await gate.WaitAsync(ct).ConfigureAwait(false);
+                try
+                {
+                    await using var tx = await db.Database.BeginTransactionAsync(ct).ConfigureAwait(false);
+                    await apply(this).ConfigureAwait(false);
+                    await KeepLiveFilesAsync(db, ct).ConfigureAwait(false);
+                    Flush();
+                    ct.ThrowIfCancellationRequested();
+                    committing = true;
+                    await tx.CommitAsync(CancellationToken.None).ConfigureAwait(false);
+                }
+                finally
+                {
+                    db.ChangeTracker.Clear();
+                    gate.Release();
+                }
+            }
+            catch
+            {
+                // Ambiguous commit outcome: defer to recovery rather than deleting a live blob.
+                if (!committing) Finish(false);
+                throw;
+            }
+            Finish(true);
+        }
+    }
+
+    private static IQueryable<string> References(MailtideDbContext db, Guid account) =>
+        db.Attachments.Where(a => a.AccountId == account).Select(a => a.BlobRelativePath)
+            .Concat(db.DraftAttachments.Where(a => a.AccountId == account).Select(a => a.BlobRelativePath))
+            .Concat(db.OutboxAttachments.Where(a => a.AccountId == account).Select(a => a.BlobRelativePath));
+
+    private async Task KeepLiveFilesAsync(MailtideDbContext db, CancellationToken ct)
+    {
+        if (_retired.Count == 0) return;
+        // A legacy copy may still reference the same blob under a different
+        // row ID or path separator. Inspect all owners in the writer snapshot.
+        // Limit parameters even for a cleanup page with many attachments.
+        var candidates = _retired.ToHashSet();
+        var live = References(db, _account);
+        if (candidates.Count <= 256)
+        {
+            var paths = candidates.Select(RelativePath)
+                .SelectMany(path => new[] { path.Replace('\\', '/'), path.Replace('/', '\\') }).ToArray();
+            live = live.Where(p => paths.Contains(p));
+        }
+        await foreach (var path in live.AsAsyncEnumerable().WithCancellation(ct).ConfigureAwait(false))
+            if (AttachmentBlob.TryParsePath(_account, path, out var id)) candidates.Remove(id);
+        _retired.RemoveAll(id => !candidates.Contains(id));
+    }
+
     public void Finish(bool committed)
     {
         if (_stream is null) return;
         try
         {
             foreach (var id in committed ? _retired : _created)
-                File.Delete(Path.Combine(_root, RelativePath(id)));
+                DeleteCandidate(id);
             var path = _stream.Name;
             Dispose();
             File.Delete(path);
@@ -67,6 +130,16 @@ internal sealed class SyncBlobJournal : IDisposable
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             // Leave the journal for startup. Never undo a confirmed database commit.
+        }
+    }
+
+    private void DeleteCandidate(Guid id)
+    {
+        try { File.Delete(AttachmentBlob.ResolvePath(_root, _account, RelativePath(id))); }
+        catch (DirectoryNotFoundException)
+        {
+            // A failed first write or Account removal can leave a journal
+            // with no directory. Its missing candidates are already gone.
         }
     }
 
@@ -78,26 +151,27 @@ internal sealed class SyncBlobJournal : IDisposable
         {
             var parts = Path.GetFileNameWithoutExtension(path).Split('-');
             if (parts.Length != 3 || !Guid.TryParseExact(parts[1], "N", out var account)
-                || !Guid.TryParseExact(parts[2], "N", out _)) continue;
+                || !Guid.TryParseExact(parts[2], "N", out var run)
+                || Path.GetFileName(path) != $".sync-{account:N}-{run:N}.journal") continue;
             try
             {
+                AccountPartition.RequireUnlinked(path);
                 using var journal = new SyncBlobJournal(root, account);
                 using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.None))
                 {
                     // Enqueue and Edit as Draft transfer ownership atomically. Check
                     // all three tables in one SQLite snapshot, even across windows.
-                    var references = db.Attachments.Where(a => a.AccountId == account).Select(a => a.BlobRelativePath)
-                        .Concat(db.DraftAttachments.Where(a => a.AccountId == account).Select(a => a.BlobRelativePath))
-                        .Concat(db.OutboxAttachments.Where(a => a.AccountId == account).Select(a => a.BlobRelativePath));
+                    var references = References(db, account);
                     var bytes = new byte[16];
                     while (stream.Length - stream.Position >= bytes.Length)
                     {
                         stream.ReadExactly(bytes);
-                        var key = journal.RelativePath(new Guid(bytes));
+                        var id = new Guid(bytes);
+                        var key = journal.RelativePath(id);
                         var portable = key.Replace('\\', '/');
                         var windows = key.Replace('/', '\\');
                         if (!await references.AnyAsync(p => p == portable || p == windows, ct).ConfigureAwait(false))
-                            File.Delete(Path.Combine(root, key));
+                            journal.DeleteCandidate(id);
                     }
                 }
                 File.Delete(path);

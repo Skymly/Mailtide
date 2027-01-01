@@ -11,6 +11,8 @@ internal sealed partial class LoopbackImapServer
     public int DropDuringBodyNumber { get; set; }
     public int DropAfterStoreNumber { get; set; }
     public bool RejectStore { get; set; }
+    public bool DisableMove { get; set; }
+    public int PlainExpunges { get; private set; }
     public bool DisableUidPlus { get; set; }
     public string? IncompleteSearchPath { get; set; }
 
@@ -28,10 +30,33 @@ internal sealed partial class LoopbackImapServer
 
     public SeededMailbox Snapshot(string path) => FindMailbox(path) ?? throw new KeyNotFoundException();
 
+    public void RemoveMailbox(string path)
+    {
+        lock (_mailboxes)
+            _mailboxes.RemoveAll(box => box.Path == path);
+    }
+
     public void Replace(SeededMailbox mailbox)
     {
         lock (_mailboxes)
             _mailboxes[_mailboxes.IndexOf(Snapshot(mailbox.Path))] = mailbox;
+    }
+
+    private bool ChangeFolder(string command, bool rename)
+    {
+        var args = System.Text.RegularExpressions.Regex.Matches(command, "\"[^\"]*\"|\\S+")
+            .Select(match => Unquote(match.Value)).Skip(1).ToArray();
+        lock (_mailboxes)
+        {
+            if (args.Length != (rename ? 2 : 1) || FindMailbox(args[0]) is not { } previous) return false;
+            if (rename)
+            {
+                if (FindMailbox(args[1]) != null) return false;
+                _mailboxes[_mailboxes.IndexOf(previous)] = previous with { Path = args[1] };
+            }
+            else RemoveMailbox(args[0]);
+            return true;
+        }
     }
 
     private bool Store(string path, uint uid, bool star, bool value)
@@ -103,17 +128,21 @@ internal sealed partial class LoopbackImapServer
         }
     }
 
-    private async Task<bool> FetchAsync(StreamWriter writer, Stream stream, string path, string command)
+    private async Task<bool> FetchAsync(StreamWriter writer, Stream stream, string path, string command,
+        bool body, ImapReply reply, HashSet<uint>? bodyUids)
     {
         var messages = Snapshot(path).Messages;
         // RFC822.SIZE requests metadata only. Returning a MIME literal here
         // would make even an unchanged sync download every body.
-        var body = command.Contains("BODY.PEEK[]", StringComparison.Ordinal)
-                   || command.Contains("BODY[]", StringComparison.Ordinal);
         if (!body)
             Interlocked.Increment(ref _summaries);
 
-        foreach (var index in MatchingIndexes(messages, ParseUidSet(command)))
+        var indexes = MatchingIndexes(messages, bodyUids ?? ParseUidSet(command));
+        if (reply == ImapReply.OmitLast) indexes = indexes.SkipLast(1);
+        if (reply == ImapReply.Reverse) indexes = indexes.Reverse();
+        if (reply == ImapReply.Duplicate) indexes = indexes.Append(indexes.First());
+        if (reply == ImapReply.Extra) indexes = indexes.Append(Enumerable.Range(0, messages.Count).Except(indexes).First());
+        foreach (var index in indexes)
         {
             var msg = messages[index];
             var flags = ((msg.IsRead ? "\\Seen " : "") + (msg.IsFlagged ? "\\Flagged " : "")
@@ -124,13 +153,13 @@ internal sealed partial class LoopbackImapServer
             if (!body)
             {
                 var envelope = command.Contains("ENVELOPE", StringComparison.Ordinal) ? Envelope(msg) : "";
-                var size = Encoding.ASCII.GetByteCount(msg.Rfc822);
-                await writer.WriteLineAsync($"{header} RFC822.SIZE {size}{envelope})");
+                var size = reply == ImapReply.OmitSize ? "" : $" RFC822.SIZE {msg.MimeBytes?.Length ?? Encoding.ASCII.GetByteCount(msg.Rfc822)}";
+                await writer.WriteLineAsync($"{header}{size}{envelope})");
                 continue;
             }
 
             var request = Interlocked.Increment(ref _bodies);
-            var bytes = Encoding.ASCII.GetBytes(msg.Rfc822);
+            var bytes = msg.MimeBytes ?? Encoding.ASCII.GetBytes(msg.Rfc822);
             await writer.WriteLineAsync($"{header} BODY[] {{{bytes.Length}}}");
             if (request == DropDuringBodyNumber)
             {

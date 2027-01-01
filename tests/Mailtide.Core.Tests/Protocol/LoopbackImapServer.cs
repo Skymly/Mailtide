@@ -13,11 +13,26 @@ internal sealed partial class LoopbackImapServer : IAsyncDisposable
     private readonly TcpListener _listener;
     private readonly CancellationTokenSource _cts = new();
     private readonly Task _acceptLoop;
+    private readonly List<Task> _sessions = [];
+    private int _activeSessions, _bodyRequests, _bodyCommands;
+    private ImapSchedule? _schedule;
+    public ImapSchedule Schedule => LazyInitializer.EnsureInitialized(ref _schedule);
+    public TimeSpan ResponseDelay { get; set; }
+    private long _delayTicks;
+    public TimeSpan MeasuredDelay => TimeSpan.FromTicks(Interlocked.Read(ref _delayTicks));
+
+    public int ActiveSessions => Volatile.Read(ref _activeSessions);
+    public int BodyCommands => Volatile.Read(ref _bodyCommands);
+    public int BodyRequests => Volatile.Read(ref _bodyRequests);
+    public Action<IReadOnlyCollection<uint>>? ObserveBodyRequest { get; set; }
     private readonly List<SeededMailbox> _mailboxes;
     private readonly string _username;
     private readonly string _password;
     private readonly bool _rejectAuth;
     private readonly bool _dropOnIdle;
+
+    private int _appendCommands;
+    public int AppendCommands => Volatile.Read(ref _appendCommands);
 
     public string? LastCreateArgument { get; private set; }
 
@@ -71,7 +86,8 @@ internal sealed partial class LoopbackImapServer : IAsyncDisposable
         {
         }
 
-        _cts.Dispose();
+        try { await Task.WhenAll(_sessions).ConfigureAwait(false); }
+        finally { _cts.Dispose(); }
     }
 
     private async Task AcceptLoopAsync(CancellationToken cancellationToken)
@@ -96,11 +112,24 @@ internal sealed partial class LoopbackImapServer : IAsyncDisposable
                 return;
             }
 
-            _ = Task.Run(() => HandleClientAsync(client), CancellationToken.None);
+            int session = _sessions.Count + 1;
+            _sessions.Add(RunSessionAsync(client, session, cancellationToken));
         }
     }
 
-    private async Task HandleClientAsync(TcpClient tcp)
+    private async Task RunSessionAsync(TcpClient tcp, int session, CancellationToken ct)
+    {
+        Interlocked.Increment(ref _activeSessions);
+        using var closer = ct.Register(static s => ((TcpClient)s!).Dispose(), tcp);
+        try { await HandleClientAsync(tcp, session).ConfigureAwait(false); }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+        catch (ObjectDisposedException) when (ct.IsCancellationRequested) { }
+        catch (SocketException) { } // A cancelled client can close during a response.
+        catch (IOException ex) when (ex.InnerException is SocketException || ct.IsCancellationRequested) { }
+        finally { Interlocked.Decrement(ref _activeSessions); }
+    }
+
+    private async Task HandleClientAsync(TcpClient tcp, int session)
     {
         using var _ = tcp;
         tcp.NoDelay = true;
@@ -116,6 +145,7 @@ internal sealed partial class LoopbackImapServer : IAsyncDisposable
             .ConfigureAwait(false);
 
         string? selectedPath = null;
+        string? previousPage = null;
 
         while (true)
         {
@@ -135,8 +165,48 @@ internal sealed partial class LoopbackImapServer : IAsyncDisposable
             var command = parts.Length > 1 ? parts[1] : string.Empty;
             var upper = command.ToUpperInvariant();
             Interlocked.Increment(ref _commands);
+            var body = upper.Contains("BODY.PEEK[]", StringComparison.Ordinal)
+                || upper.Contains("BODY[]", StringComparison.Ordinal);
+            var bodyUids = body ? ParseUidSet(upper) : null;
+            if (body)
+            {
+                Interlocked.Increment(ref _bodyCommands);
+                Interlocked.Add(ref _bodyRequests, bodyUids?.Count ?? 1);
+                if (bodyUids is not null) ObserveBodyRequest?.Invoke(bodyUids);
+            }
+            if (ResponseDelay > TimeSpan.Zero)
+            {
+                var start = System.Diagnostics.Stopwatch.GetTimestamp();
+                await Task.Delay(ResponseDelay, _cts.Token).ConfigureAwait(false);
+                Interlocked.Add(ref _delayTicks, System.Diagnostics.Stopwatch.GetElapsedTime(start).Ticks);
+            }
+            var reply = ImapReply.Normal;
+            if (Volatile.Read(ref _schedule) is { } schedule)
+            {
+                reply = await schedule.ReachAsync(session, ImapSchedule.Classify(upper, body), _cts.Token)
+                    .ConfigureAwait(false);
+                if (reply == ImapReply.Disconnect) return;
+                if (reply is ImapReply.Refuse or ImapReply.Unavailable or ImapReply.LoginExpired)
+                {
+                    var code = reply switch
+                    {
+                        ImapReply.Unavailable => "UNAVAILABLE",
+                        ImapReply.LoginExpired => "AUTHENTICATIONFAILED",
+                        _ => "NOPERM",
+                    };
+                    await writer.WriteLineAsync($"{tag} NO [{code}] Request refused");
+                    continue;
+                }
+                if (reply == ImapReply.ReportEpoch)
+                    await writer.WriteLineAsync($"* OK [UIDVALIDITY {Snapshot(selectedPath!).UidValidity}] New epoch");
+            }
 
-            if (upper.StartsWith("AUTHENTICATE XOAUTH2", StringComparison.Ordinal))
+            if (upper.StartsWith("APPEND ", StringComparison.Ordinal))
+            {
+                Interlocked.Increment(ref _appendCommands);
+                await writer.WriteLineAsync($"{tag} BAD APPEND not supported").ConfigureAwait(false);
+            }
+            else if (upper.StartsWith("AUTHENTICATE XOAUTH2", StringComparison.Ordinal))
             {
                 var valid = await Authentication.AcceptOAuthAsync(command, "+", reader, writer, _username, _password)
                     .ConfigureAwait(false);
@@ -202,8 +272,9 @@ internal sealed partial class LoopbackImapServer : IAsyncDisposable
             }
             else if (upper.StartsWith("CAPABILITY", StringComparison.Ordinal))
             {
+                var move = DisableMove ? "" : " MOVE";
                 var uidPlus = DisableUidPlus ? "" : " UIDPLUS";
-                await writer.WriteLineAsync($"* CAPABILITY IMAP4rev1 IDLE MOVE{uidPlus} UNSELECT {Authentication.ImapCapabilities} NAMESPACE")
+                await writer.WriteLineAsync($"* CAPABILITY IMAP4rev1 IDLE{move}{uidPlus} UNSELECT {Authentication.ImapCapabilities} NAMESPACE")
                     .ConfigureAwait(false);
                 await writer.WriteLineAsync($"{tag} OK CAPABILITY completed").ConfigureAwait(false);
             }
@@ -211,6 +282,12 @@ internal sealed partial class LoopbackImapServer : IAsyncDisposable
             {
                 await writer.WriteLineAsync("* NAMESPACE ((\"\" \"/\")) NIL NIL").ConfigureAwait(false);
                 await writer.WriteLineAsync($"{tag} OK NAMESPACE completed").ConfigureAwait(false);
+            }
+            else if (upper.StartsWith("DELETE ", StringComparison.Ordinal) || upper.StartsWith("RENAME ", StringComparison.Ordinal))
+            {
+                var ok = reply == ImapReply.NoEffect || ChangeFolder(command, upper.StartsWith("RENAME ", StringComparison.Ordinal));
+                if (reply == ImapReply.LoseReply) return;
+                await writer.WriteLineAsync($"{tag} {(ok ? "OK" : "NO")} mutation");
             }
             else if (upper.StartsWith("CREATE", StringComparison.Ordinal))
             {
@@ -221,8 +298,15 @@ internal sealed partial class LoopbackImapServer : IAsyncDisposable
                 IReadOnlyList<string> attrs = name.EndsWith('/')
                     ? ["Noselect"]
                     : [];
-                lock (_mailboxes)
-                    _mailboxes.Add(new SeededMailbox(path, attrs, []));
+                if (FindMailbox(path) != null)
+                {
+                    await writer.WriteLineAsync($"{tag} NO already exists");
+                    continue;
+                }
+                if (reply != ImapReply.NoEffect)
+                    lock (_mailboxes)
+                        _mailboxes.Add(new SeededMailbox(path, attrs, []));
+                if (reply == ImapReply.LoseReply) return;
                 await writer.WriteLineAsync($"{tag} OK CREATE completed").ConfigureAwait(false);
             }
             else if (upper.StartsWith("LIST", StringComparison.Ordinal))
@@ -230,6 +314,7 @@ internal sealed partial class LoopbackImapServer : IAsyncDisposable
                 SeededMailbox[] snapshot;
                 lock (_mailboxes)
                     snapshot = _mailboxes.ToArray();
+                if (reply == ImapReply.OmitLast) snapshot = snapshot.SkipLast(1).ToArray();
                 foreach (var mailbox in snapshot)
                 {
                     var attrs = string.Join(' ', mailbox.Attributes.Select(a => "\\" + a));
@@ -265,6 +350,11 @@ internal sealed partial class LoopbackImapServer : IAsyncDisposable
                 var mailbox = FindMailbox(selectedPath);
                 var count = mailbox?.Messages.Count ?? 0;
                 await writer.WriteLineAsync("+ idling").ConfigureAwait(false);
+                if (reply == ImapReply.EndIdle)
+                {
+                    await writer.WriteLineAsync($"{tag} OK IDLE terminated");
+                    continue;
+                }
                 if (_dropOnIdle)
                 {
                     return;
@@ -274,8 +364,12 @@ internal sealed partial class LoopbackImapServer : IAsyncDisposable
                 while (true)
                 {
                     var done = await reader.ReadLineAsync().ConfigureAwait(false);
-                    if (done is null || done.Equals("DONE", StringComparison.OrdinalIgnoreCase))
+                    if (done is null) return;
+                    if (done.Equals("DONE", StringComparison.OrdinalIgnoreCase))
                     {
+                        Interlocked.Increment(ref _commands);
+                        if (_schedule is { } idlePlan)
+                            await idlePlan.ReachAsync(session, ImapOperation.Done, _cts.Token).ConfigureAwait(false);
                         break;
                     }
                 }
@@ -285,6 +379,7 @@ internal sealed partial class LoopbackImapServer : IAsyncDisposable
             else if (upper.StartsWith("SELECT ", StringComparison.Ordinal)
                      || upper.StartsWith("EXAMINE ", StringComparison.Ordinal))
             {
+                previousPage = null;
                 selectedPath = Unquote(command.Split(' ', 2)[1]);
                 var mailbox = FindMailbox(selectedPath);
                 var count = mailbox?.Messages.Count ?? 0;
@@ -308,7 +403,8 @@ internal sealed partial class LoopbackImapServer : IAsyncDisposable
             else if (upper.StartsWith("UID SEARCH ", StringComparison.Ordinal))
             {
                 var uids = FindMailbox(selectedPath)!.Messages.Select(m => m.Uid);
-                if (selectedPath == IncompleteSearchPath)
+                if (reply == ImapReply.Reverse) uids = uids.Reverse();
+                if (reply == ImapReply.OmitLast || selectedPath == IncompleteSearchPath)
                     uids = uids.SkipLast(1);
                 await writer.WriteLineAsync(("* SEARCH " + string.Join(' ', uids)).TrimEnd());
                 await writer.WriteLineAsync($"{tag} OK SEARCH completed");
@@ -325,6 +421,7 @@ internal sealed partial class LoopbackImapServer : IAsyncDisposable
                     await writer.WriteLineAsync($"{tag} NO Transfer failed");
                     continue;
                 }
+                if (reply == ImapReply.LoseReply) return;
                 if (copy)
                 {
                     await writer.WriteLineAsync($"{tag} OK [COPYUID {moved.Epoch} {uid} {moved.Uid}] Copied");
@@ -336,7 +433,10 @@ internal sealed partial class LoopbackImapServer : IAsyncDisposable
             }
             else if (upper.Contains("FETCH", StringComparison.Ordinal))
             {
-                if (!await FetchAsync(writer, stream, selectedPath!, upper))
+                var requested = reply == ImapReply.ReplayPage
+                    ? previousPage ?? throw new InvalidOperationException("Missing previous summary request.") : upper;
+                if (!body) previousPage = upper;
+                if (!await FetchAsync(writer, stream, selectedPath!, requested, body, reply, bodyUids))
                     return;
                 await writer.WriteLineAsync($"{tag} OK FETCH completed");
             }
@@ -346,7 +446,10 @@ internal sealed partial class LoopbackImapServer : IAsyncDisposable
                 var request = Interlocked.Increment(ref _stores);
                 var star = args[4].Contains("\\FLAGGED", StringComparison.Ordinal);
                 if (!RejectStore && args[4].Contains("\\DELETED", StringComparison.Ordinal))
-                    SetDeleted(selectedPath!, ParseUidSet(command)!, args[3].StartsWith('+'));
+                {
+                    if (reply != ImapReply.NoEffect)
+                        SetDeleted(selectedPath!, ParseUidSet(command)!, args[3].StartsWith('+'));
+                }
                 else if (RejectStore || !Store(selectedPath!, uint.Parse(args[2]), star, args[3].StartsWith('+')))
                 {
                     await writer.WriteLineAsync($"{tag} NO STORE failed");
@@ -358,8 +461,11 @@ internal sealed partial class LoopbackImapServer : IAsyncDisposable
             }
             else if (upper == "EXPUNGE" || upper.StartsWith("UID EXPUNGE ", StringComparison.Ordinal))
             {
-                foreach (int sequence in Expunge(selectedPath!, ParseUidSet(command)))
-                    await writer.WriteLineAsync($"* {sequence} EXPUNGE");
+                if (upper == "EXPUNGE") ++PlainExpunges;
+                if (reply != ImapReply.NoEffect)
+                    foreach (int sequence in Expunge(selectedPath!, ParseUidSet(command)))
+                        await writer.WriteLineAsync($"* {sequence} EXPUNGE");
+                if (reply == ImapReply.LoseReply) return;
                 await writer.WriteLineAsync($"{tag} OK EXPUNGE completed");
             }
             else if (upper.StartsWith("LOGOUT", StringComparison.Ordinal))
@@ -492,6 +598,9 @@ internal sealed record SeededImapMessage(
 
     public string? InternetMessageId { get; init; }
 
+    // Use an exact wire literal for independent MIME tests only.
+    public byte[]? MimeBytes { get; init; }
+
     public string? ReferencesHeader { get; init; }
 
     public string? To { get; init; }
@@ -534,6 +643,15 @@ internal sealed record SeededImapMessage(
         }
     }
 
+    private static string TextPart(string kind, string text)
+    {
+        var header = $"Content-Type: text/{kind}; charset=utf-8\r\n";
+        return Ascii.IsValid(text)
+            ? header + "\r\n" + text + "\r\n"
+            : header + "Content-Transfer-Encoding: base64\r\n\r\n"
+              + Convert.ToBase64String(Encoding.UTF8.GetBytes(text), Base64FormattingOptions.InsertLineBreaks) + "\r\n";
+    }
+
     public string Rfc822
     {
         get
@@ -550,8 +668,7 @@ internal sealed record SeededImapMessage(
                 sb.Append("Content-Type: multipart/mixed; boundary=\"").Append(boundary).Append("\"\r\n");
                 sb.Append("\r\n");
                 sb.Append("--").Append(boundary).Append("\r\n");
-                sb.Append("Content-Type: text/plain; charset=utf-8\r\n\r\n");
-                sb.Append(BodyText).Append("\r\n");
+                sb.Append(TextPart("plain", BodyText));
                 foreach (var attachment in Attachments)
                 {
                     sb.Append("--").Append(boundary).Append("\r\n");
@@ -586,9 +703,7 @@ internal sealed record SeededImapMessage(
                     $"Date: {InternalDate.UtcDateTime:r}\r\n" +
                     ThreadHeaders +
                     "MIME-Version: 1.0\r\n" +
-                    "Content-Type: text/html; charset=utf-8\r\n" +
-                    "\r\n" +
-                    $"{HtmlBody}\r\n";
+                    TextPart("html", HtmlBody);
             }
 
             return
@@ -597,9 +712,7 @@ internal sealed record SeededImapMessage(
                 $"Date: {InternalDate.UtcDateTime:r}\r\n" +
                 ThreadHeaders +
                 "MIME-Version: 1.0\r\n" +
-                "Content-Type: text/plain; charset=utf-8\r\n" +
-                "\r\n" +
-                $"{BodyText}\r\n";
+                TextPart("plain", BodyText);
         }
     }
 }

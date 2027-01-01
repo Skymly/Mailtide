@@ -82,6 +82,30 @@ public sealed class OAuthLoopbackTests
     }
 
     [TestMethod]
+    public async Task A_batch_reuses_one_OAuth_SMTP_session_after_a_rotation_without_password_auth()
+    {
+        using var fixture = new CoreAppFixture();
+        var access = Guid.NewGuid().ToString("N");
+        await using var smtp = LoopbackSmtpServer.Start(Address, access);
+        smtp.Authentication.OAuthEnabled = true;
+        var account = await PrepareAsync(fixture, OAuthProvider.Google, access, 1, smtp.Port);
+        await using var app = await OpenAsync(fixture);
+        var second = await app.SaveDraftAsync(account, new([Recipient], "Second", "Two"));
+        await app.SendAsync(account, second.Id);
+        fixture.OAuth.RefreshResult = new(access, "replacement");
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        await app.SendNowAsync(account, deadline.Token);
+        Assert.AreEqual(1, fixture.OAuth.RefreshCallCount);
+        Assert.AreEqual((1, 0), (smtp.Authentication.OAuthRequests, smtp.Authentication.PasswordRequests));
+        Assert.AreEqual(2, smtp.AcceptedMessages.Count);
+        Assert.AreEqual(1, smtp.AcceptedMessages.Count(m => m.Contains("Subject: Submitted")));
+        Assert.AreEqual(1, smtp.AcceptedMessages.Count(m => m.Contains("Subject: Second")));
+        Assert.IsEmpty(await app.ListOutboxAsync(account));
+        var current = (await app.ListAccountsAsync()).Single();
+        Assert.IsTrue(await fixture.SecureStorage.RetrieveSecretAsync(current.CredentialHandle) == "replacement");
+    }
+
+    [TestMethod]
     [DataRow(false)]
     [DataRow(true)]
     public async Task OAuth_never_falls_back_to_password_when_XOAUTH2_is_missing_or_rejected(bool advertised)

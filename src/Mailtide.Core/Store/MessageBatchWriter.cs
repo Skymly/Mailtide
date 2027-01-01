@@ -18,9 +18,9 @@ internal static class MessageBatchWriter
         command.CommandText = """
             INSERT INTO Messages (Id,AccountId,MailboxId,RemoteId,Subject,FromAddress,ReceivedAt,
                 IsRead,IsFlagged,BodyText,BodyHtml,PreviewText,InternetMessageId,ReferencesJson,
-                ToAddresses,CcAddresses,BccAddresses,ReplyToAddresses,SizeBytes)
+                ToAddresses,CcAddresses,BccAddresses,ReplyToAddresses,SizeBytes,BodyFetched)
             VALUES ($id,$account,$box,$uid,$subject,$from,$date,$read,$star,$plain,$html,$preview,
-                $mid,$refs,$to,$cc,$bcc,$reply,$size)
+                $mid,$refs,$to,$cc,$bcc,$reply,$size,$fetched)
             """;
         SqliteParameter Text(string name) => command.Parameters.Add(name, SqliteType.Text);
         SqliteParameter Number(string name) => command.Parameters.Add(name, SqliteType.Integer);
@@ -43,6 +43,7 @@ internal static class MessageBatchWriter
         var bcc = Text("$bcc");
         var reply = Text("$reply");
         var size = Number("$size");
+        var fetched = Number("$fetched");
         using var index = MessageSearchIndex.CreateUpsertCommand(db);
         foreach (var row in rows)
         {
@@ -66,7 +67,9 @@ internal static class MessageBatchWriter
             bcc.Value = row.BccAddresses;
             reply.Value = row.ReplyToAddresses;
             size.Value = row.SizeBytes;
-            await command.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            fetched.Value = row.BodyFetched;
+            if (await command.ExecuteNonQueryAsync(ct).ConfigureAwait(false) != 1)
+                throw new InvalidDataException("Message insert was not applied.");
             await MessageSearchIndex.UpsertAsync(index, row, ct).ConfigureAwait(false);
         }
     }

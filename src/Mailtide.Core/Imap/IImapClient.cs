@@ -29,6 +29,16 @@ public interface IImapClient : IAsyncDisposable
     Task<IReadOnlyList<RemoteMailbox>> ListMailboxesAsync(
         CancellationToken cancellationToken = default);
 
+    // Role checks complement the epoch checks on the selected source and
+    // destination. MailKit refreshes both sets of LIST attributes in one pass.
+    async Task RequireRolesAsync(IReadOnlyList<(string Path, MailboxRole? Role)> expected, CancellationToken ct)
+    {
+        var current = await ListMailboxesAsync(ct).ConfigureAwait(false);
+        foreach (var (path, role) in expected)
+            if (current.SingleOrDefault(box => box.Path == path) is not { } found || found.Role != role)
+                throw new ImapProtocolException("Mailbox role changed. Sync before retrying.");
+    }
+
     // A path can be reused after a folder is deleted. A null expectation is
     // reserved for learning the identity immediately after CREATE.
     async Task<RemoteMailbox> RequireMailboxIdentityAsync(
@@ -61,7 +71,7 @@ public interface IImapClient : IAsyncDisposable
     {
         var boxes = await ListMailboxesAsync(cancellationToken).ConfigureAwait(false);
         if (epoch == 0 || boxes.SingleOrDefault(b => b.Path == path)?.UidValidity != epoch)
-            throw new InvalidOperationException("Mailbox identity changed. Sync before retrying.");
+            throw new FlagRejectedException(identityChanged: true);
 
         await (star ? SetFlaggedAsync(path, remoteId, value, cancellationToken)
             : value ? SetSeenAsync(path, remoteId, cancellationToken)
@@ -80,6 +90,15 @@ public interface IImapClient : IAsyncDisposable
             cancellationToken.ThrowIfCancellationRequested();
             yield return batch;
         }
+    }
+
+    // An apparently complete stream that omits cached UIDs needs corroboration
+    // before cleanup. Adapters with a UID-only operation can avoid fetching envelopes.
+    async Task ConfirmManifestAsync(RemoteMailbox mailbox, IReadOnlySet<string> seen, CancellationToken ct)
+    {
+        var rows = await FetchMessageSummariesAsync(mailbox.Path, ct).ConfigureAwait(false);
+        if (rows.Count != seen.Count || !seen.SetEquals(rows.Select(row => row.RemoteId)))
+            throw new ImapProtocolException("Conflicting mailbox manifests.");
     }
 
     Task<IReadOnlyList<RemoteMessage>> FetchBodiesAsync(RemoteMailbox mailbox,
@@ -230,6 +249,9 @@ public sealed record RemoteMessage(
     public IReadOnlyList<string> ReplyToAddresses { get; init; } = Array.Empty<string>();
 
     public string? BodyHtml { get; init; }
+
+    /// <summary>A complete response can legitimately contain no body.</summary>
+    public bool BodyFetched { get; init; }
 
     public string? InternetMessageId { get; init; }
 

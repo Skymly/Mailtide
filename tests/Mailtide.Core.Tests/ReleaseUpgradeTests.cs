@@ -6,17 +6,19 @@ namespace Mailtide.Core.Tests;
 [TestClass]
 public sealed class ReleaseUpgradeTests
 {
-    private static SqliteConnection Seed(CoreAppFixture fixture)
+    private static SqliteConnection Seed(CoreAppFixture fixture) => Seed(fixture.AppDataDirectory);
+
+    internal static SqliteConnection Seed(string root)
     {
-        Directory.CreateDirectory(fixture.AppDataDirectory);
-        var db = StoreTestDatabase.Open(Path.Combine(fixture.AppDataDirectory, "mailtide.db"));
+        Directory.CreateDirectory(root);
+        var db = StoreTestDatabase.Open(Path.Combine(root, "mailtide.db"));
         using var cmd = db.CreateCommand();
         cmd.CommandText = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "ReleaseV2.sql"));
         cmd.ExecuteNonQuery();
         foreach (var (table, content) in new[] { ("Attachments", "in"), ("DraftAttachments", "draft"), ("OutboxAttachments", "out") })
         {
             cmd.CommandText = $"SELECT BlobRelativePath FROM {table}";
-            var path = Path.Combine(fixture.AppDataDirectory, (string)cmd.ExecuteScalar()!);
+            var path = Path.Combine(root, (string)cmd.ExecuteScalar()!);
             Directory.CreateDirectory(Path.GetDirectoryName(path)!);
             File.WriteAllText(path, content);
         }
@@ -124,6 +126,10 @@ public sealed class ReleaseUpgradeTests
     [DataRow(12, "SELECT count(*) FROM sqlite_master WHERE name='PendingFlags'", 1L)]
     [DataRow(13, "SELECT count(*) FROM MessageSubstringFts WHERE MessageSubstringFts MATCH 'mlnee'", 1L)]
     [DataRow(14, "SELECT count(*) FROM pragma_table_info('Mailboxes') WHERE name='InitialSyncPending'", 1L)]
+    [DataRow(15, "SELECT (SELECT count(*) FROM pragma_table_info('DraftAttachments') WHERE name='ContentId')"
+        + "+(SELECT count(*) FROM pragma_table_info('OutboxAttachments') WHERE name='ContentId')", 2L)]
+    [DataRow(16, "SELECT count(*) FROM sqlite_master WHERE name='TransferReviews'", 1L)]
+    [DataRow(17, "SELECT count(*) FROM pragma_table_info('Messages') WHERE name='BodyFetched'", 1L)]
     public async Task Each_new_checkpoint_can_resume_from_the_prior_release_step(int version, string probe, long expected)
     {
         using var f = new CoreAppFixture();

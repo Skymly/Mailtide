@@ -6,6 +6,19 @@ namespace Mailtide.Core;
 
 public sealed partial class MailtideApp
 {
+    public async Task<MessageInfo?> GetMessageInfoAsync(
+        Guid accountId, Guid messageId, CancellationToken cancellationToken = default)
+    {
+        await _dbGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var row = await MessageHeaders(_db.Messages.Where(m => m.AccountId == accountId && m.Id == messageId))
+                .SingleOrDefaultAsync(cancellationToken).ConfigureAwait(false);
+            return row?.ToInfo();
+        }
+        finally { _dbGate.Release(); }
+    }
+
     public async Task FetchMessageBodyAsync(
         Guid accountId,
         Guid messageId,
@@ -21,7 +34,6 @@ public sealed partial class MailtideApp
             MailboxRecord mailbox;
             RemoteMessageSummary summary;
             AccountImapEndpoint endpoint;
-            string? secret;
 
             await _dbGate.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
@@ -39,7 +51,7 @@ public sealed partial class MailtideApp
                 var account = await RequireAccountAsync(accountId, cancellationToken).ConfigureAwait(false);
                 summary = new RemoteMessageSummary(message.RemoteId, message.IsRead, message.Subject,
                     message.FromAddress, message.ReceivedAt, message.IsFlagged) { SizeBytes = message.SizeBytes };
-                (endpoint, secret) = await BindImapEndpointAsync(account, cancellationToken).ConfigureAwait(false);
+                endpoint = ToImapEndpoint(account);
             }
             finally
             {
@@ -48,13 +60,13 @@ public sealed partial class MailtideApp
 
             IReadOnlyList<RemoteMessage> fetched = [];
             await UsingAuthenticatedImapAsync(
+                    accountId,
                     endpoint,
-                    secret,
-                    async client =>
+                    async (client, command) =>
                     {
-                        var current = await client.RequireMailboxIdentityAsync(mailbox.Path, mailbox.UidValidity, cancellationToken)
+                        var current = await client.RequireMailboxIdentityAsync(mailbox.Path, mailbox.UidValidity, command)
                             .ConfigureAwait(false);
-                        fetched = await client.FetchBodiesAsync(current, [summary], cancellationToken)
+                        fetched = await client.FetchBodiesAsync(current, [summary], command)
                             .ConfigureAwait(false);
                     },
                     cancellationToken)
@@ -63,6 +75,9 @@ public sealed partial class MailtideApp
             if (fetched.Count != 1 || fetched[0].RemoteId != summary.RemoteId)
                 throw new ImapProtocolException("The Message body could not be downloaded.");
             var remote = fetched[0];
+            if (remote.Attachments.Count > 0 && !await AccountPartition.EnsureBlobsAsync(
+                    _appDataDirectory, accountId, _db, _dbGate, cancellationToken).ConfigureAwait(false))
+                throw new InvalidOperationException("The Account was removed.");
 
             await _snapshotSync.CommitAsync(accountId, new(_appDataDirectory, accountId), async journal =>
             {
@@ -73,6 +88,7 @@ public sealed partial class MailtideApp
                             && item.MailboxId == mailbox.Id && item.RemoteId == summary.RemoteId,
                         cancellationToken)
                     .ConfigureAwait(false);
+                message.BodyFetched = true;
                 message.BodyText = remote.BodyText;
                 message.BodyHtml = remote.BodyHtml;
                 message.PreviewText = MessagePreview.FromBody(remote.BodyText, remote.BodyHtml);
@@ -88,13 +104,14 @@ public sealed partial class MailtideApp
                 var hasAttachments = await _db.Attachments
                     .AnyAsync(item => item.MessageId == messageId, cancellationToken)
                     .ConfigureAwait(false);
+                var parts = new List<AttachmentRecord>();
                 if (!hasAttachments)
                 {
                     var plan = remote.Attachments.Select(part => (Part: part, Id: journal.Allocate())).ToArray();
                     journal.Flush();
                     foreach (var item in plan)
                     {
-                        _db.Attachments.Add(await AttachmentBlob
+                        parts.Add(await AttachmentBlob
                             .StoreAsync(
                                 accountId,
                                 messageId,
@@ -106,7 +123,8 @@ public sealed partial class MailtideApp
                     }
                 }
 
-                await SaveIndexedMessageAsync(message, cancellationToken).ConfigureAwait(false);
+                _db.Attachments.AddRange(parts);
+                await SaveIndexedMessageAsync(message, parts, cancellationToken).ConfigureAwait(false);
             }, cancellationToken).ConfigureAwait(false);
         }
         finally
@@ -115,10 +133,16 @@ public sealed partial class MailtideApp
         }
     }
 
-    private async Task SaveIndexedMessageAsync(MessageRecord message, CancellationToken cancellationToken)
+    private async Task SaveIndexedMessageAsync(MessageRecord message, List<AttachmentRecord> parts,
+        CancellationToken cancellationToken)
     {
         // Copy and manual body fetch both run inside the journaled sync transaction.
         await _db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+        if (!await _db.Messages.AnyAsync(m => m.Id == message.Id && m.AccountId == message.AccountId
+                && m.MailboxId == message.MailboxId && m.RemoteId == message.RemoteId, cancellationToken)
+                .ConfigureAwait(false))
+            throw new InvalidDataException("Message was not stored.");
+        await _snapshotSync.VerifyAttachmentsAsync(message.AccountId, parts, cancellationToken).ConfigureAwait(false);
         using var upsert = MessageSearchIndex.CreateUpsertCommand(_db);
         await MessageSearchIndex.UpsertAsync(upsert, message, cancellationToken).ConfigureAwait(false);
     }

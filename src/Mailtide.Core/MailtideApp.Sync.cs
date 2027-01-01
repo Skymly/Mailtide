@@ -53,7 +53,7 @@ public sealed partial class MailtideApp
             }
             catch (RemoteSnapshotSync.AccountRemovedException)
             {
-                lock (_statusGate) _accountStatuses.Remove(accountId);
+                ClearAccountStatus(accountId);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -64,7 +64,13 @@ public sealed partial class MailtideApp
             catch (Exception ex)
             {
                 await ClearTrackerAsync(CancellationToken.None).ConfigureAwait(false);
-                SetStatus(accountId, MapSyncError(ex));
+                // Retirement can interrupt authentication before the first
+                // snapshot write. Do not recreate a removed Account's status.
+                if (ex is OperationCanceledException
+                    && await ReadAccountSnapshotAsync(accountId, CancellationToken.None).ConfigureAwait(false) is null)
+                    ClearAccountStatus(accountId);
+                else
+                    SetStatus(accountId, MapSyncError(ex));
             }
         }
         finally
@@ -90,21 +96,10 @@ public sealed partial class MailtideApp
             throw new InvalidOperationException(AuthenticationFailedMessage);
         }
 
-        // IDLE does not own the command lease. An empty Account can be
-        // rebound while a keyring unlock or an OAuth refresh is outstanding.
-        await _dbGate.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
-        {
-            var current = await RequireAccountAsync(accountId, cancellationToken).ConfigureAwait(false);
-            if (ToImapEndpoint(current) != prepared.Value.Endpoint)
-                throw new InvalidOperationException("Account changed while starting IDLE.");
-        }
-        finally { _dbGate.Release(); }
-
         await UsingImapClientAsync(
                 prepared.Value.Endpoint,
                 prepared.Value.ProtocolSecret,
-                client => client.WaitForMailboxChangeAsync(mailboxPath, cancellationToken),
+                (client, lifetime) => client.WaitForMailboxChangeAsync(mailboxPath, lifetime),
                 cancellationToken,
                 ImapSessionPool.Kind.Idle)
             .ConfigureAwait(false);
@@ -116,6 +111,15 @@ public sealed partial class MailtideApp
     {
         await _snapshotSync.RunAsync(accountId, client, RaiseInboxArrivals,
             progress => SyncProgress?.Invoke(this, progress), cancellationToken).ConfigureAwait(false);
+        // Only a complete account snapshot has reconciled both sides of a
+        // transfer. The Account lease excludes transfers from other windows.
+        await _dbGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await _db.TransferReviews.Where(r => r.AccountId == accountId)
+                .ExecuteDeleteAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally { _dbGate.Release(); }
         SetStatus(accountId, AccountStatus.Idle());
     }
 }
