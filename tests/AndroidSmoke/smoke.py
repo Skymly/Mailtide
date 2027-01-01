@@ -11,6 +11,16 @@ PACKAGE = "com.skymly.mailtide.smoke"
 AVD = "MailtideDelivery34"
 
 
+def transition(log, previous, *, resume_after=None):
+    """Require a new pause or a higher interactive resume in the same log."""
+    events = [int(n or 0) for n in re.findall(r"\b(?:empty-ui=ok resume=(\d+)|paused)\b", log)]
+    if len(events) <= len(previous) or events[:len(previous)] != previous:
+        return None
+    if resume_after is None:
+        return events if events[-1] == 0 else None
+    return events if events[-1] > resume_after else None
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("apk", type=Path)
@@ -76,11 +86,14 @@ def main():
         state = "reopened" if attempt or installed else "created"
         marker = rf"store={state} SQLite=3\.\d+\.\d+ FTS5=ok trigram=ok Keystore=ok attachment=ok"
         wait_for(f"{state} store and feature checks", lambda: re.search(marker, logs()))
-        wait_for("interactive empty UI", lambda: "empty-ui=ok resume=1" in logs())
+        # Android can recreate the activity before the first interactive frame.
+        # Require fresh transitions after each action in this same process.
+        initial = wait_for("interactive empty UI", lambda: transition(logs(), [], resume_after=0))
         shell("input", "keyevent", "KEYCODE_HOME")
-        wait_for("pause", lambda: "paused" in logs())
+        paused = wait_for("pause after Home", lambda: transition(logs(), initial))
         shell("am", "start", "-W", "-n", activity)
-        wait_for("resume", lambda: "empty-ui=ok resume=2" in logs())
+        wait_for("interactive resume after pause",
+                 lambda: transition(logs(), paused, resume_after=initial[-1]))
         time.sleep(5)  # Catch delayed aborts after the first rendered frame.
         stable()
         if args.screenshots:
