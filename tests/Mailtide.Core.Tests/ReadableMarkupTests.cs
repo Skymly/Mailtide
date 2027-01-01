@@ -59,7 +59,8 @@ public sealed class ReadableMarkupTests
         await using var offline = await OpenAsync(f);
         var message = (await offline.ListUnifiedInboxAsync()).Single();
         Assert.AreEqual(Plain, await offline.GetMessageBodyAsync(a, message.Id));
-        Assert.AreEqual(Markup.ReplaceLineEndings("\r\n"), await offline.GetMessageHtmlAsync(a, message.Id));
+        // MIME uses CRLF on the wire. MimeKit decodes text with the platform line ending.
+        Assert.AreEqual(Markup.ReplaceLineEndings(Environment.NewLine), await offline.GetMessageHtmlAsync(a, message.Id));
         var reply = await offline.StartReplyAsync(a, message.Id);
         var forward = await offline.StartForwardAsync(a, message.Id);
         foreach (var term in new[] { "日用邮件", "cooperate", "UniqueParagraph", "OneQuote" })
