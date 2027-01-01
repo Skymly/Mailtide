@@ -2,9 +2,15 @@
 
 MailTide product ladder (`0.N`). Architecture minors at `0.5` / `0.10` / `0.15` / `0.20`.
 
-## 进行中
+## 当前候选
 
-0.22–0.25 已在本地实现并通过 Windows 和 Linux 托管回归，进入发布评估。发行版本保持不变。详见[持久化操作决策](adr/0006-durable-mail-operations.md)和[性能对照脚本](../tests/Measure-Delivery.ps1)。
+多账户与离线恢复工作进入评审，数据库版本为 V18。覆盖范围和剩余外验见[多账户日用计划](plans/daily-driver/README.md)及[验证清单](plans/daily-driver/VALIDATION.md)。平台凭据、真实收发与裁剪兼容性仍需独立验收。
+
+首次同步及 UIDVALIDITY 换代保持静默。只对已初始化的同一代中新到的未读邮件，在事务提交后尽力通知。重启不补报，提交后、回调前退出可能漏掉通知。此行为复用已有同步游标。
+
+## 历史里程碑
+
+[2026-12-12 评估与规划](plans/next.md)记录了旧基线。[0.22–0.25 本地验收记录](plans/0.22-0.25.md)及下表对应 V14 候选。历史数字仅用于复核当时的结果。另见[持久化操作决策](adr/0006-durable-mail-operations.md)和[性能对照脚本](../tests/Measure-Delivery.ps1)。
 
 | 里程碑 | 本地验收结果 | 发布评估关注点 |
 | --- | --- | --- |
@@ -12,10 +18,6 @@ MailTide product ladder (`0.N`). Architecture minors at `0.5` / `0.10` / `0.15` 
 | 0.23 | 断网阅读和标记可跨进程恢复。万封邮件中 5,000 命中的 BrowseShell 中位 137 ms，累计分配 24.41 MiB | 真实 OAuth 登录、跨设备冲突和 Core 独立查询波动 |
 | 0.24 | 100 会话的筛选范围、待同步、部分失败、重试、取消和恢复单选均已验证 | 批量操作限单个 Mailbox，归档须在线且目标有效 |
 | 0.25 | 五万封按批提交，首封可读 518 ms，中断重开复用 384 个正文。换代后内容摘要一致 | 高延迟下的额外命令、换代清理时间、超大单封和迁移空间 |
-
-## 排期
-
-_(empty until the next PlanRoadmap)_
 
 ## 已完成
 
