@@ -6,7 +6,8 @@ internal static class StoreTestDatabase
 {
     internal static SqliteConnection Open(string path)
     {
-        var connection = new SqliteConnection($"Data Source={path};Pooling=False");
+        var connection = new SqliteConnection(new SqliteConnectionStringBuilder
+            { DataSource = path, Pooling = false }.ToString());
         connection.Open();
         return connection;
     }

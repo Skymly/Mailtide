@@ -17,6 +17,9 @@ public class MailtideAndroidApplication : AvaloniaAndroidApplication<App>
     public override void OnCreate()
     {
         HostBootstrap.OpenCoreAsync = ct => AndroidComposition.OpenCoreAsync(this, ct);
+#if MAILTIDE_ANDROID_SMOKE
+        AndroidLaunchProbe.Install(this);
+#endif
         HostBootstrap.OpenDownloadedAttachment = new AndroidOpenDownloadedAttachment(this);
         HostBootstrap.OpenExternalUri = new AndroidOpenExternalUri(this);
         HostBootstrap.NotifyInboxArrival = new AndroidNotifyInboxArrival(this);

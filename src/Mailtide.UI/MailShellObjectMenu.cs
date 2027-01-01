@@ -68,6 +68,8 @@ public sealed record ObjectMenuState
     public bool MessageHasAttachments { get; init; }
 
     public bool OutboxItemFailed { get; init; }
+
+    public bool OutboxItemBusy { get; init; }
 }
 
 /// <summary>
@@ -84,7 +86,7 @@ public static class MailShellObjectMenu
             return
             [
                 new(ObjectMenuVerb.RetryOutbox, "Retry", state.ShowingOutbox && state.OutboxItemFailed),
-                new(ObjectMenuVerb.DiscardOutbox, "Discard", state.ShowingOutbox),
+                new(ObjectMenuVerb.DiscardOutbox, "Discard", state.ShowingOutbox && !state.OutboxItemBusy),
             ];
         }
 
@@ -140,7 +142,7 @@ public static class MailShellObjectMenu
                     ObjectMenuVerb.RetryOutbox,
                     "Retry",
                     state.ShowingOutbox && state.OutboxItemFailed));
-            entries.Add(new(ObjectMenuVerb.DiscardOutbox, "Discard", state.ShowingOutbox));
+            entries.Add(new(ObjectMenuVerb.DiscardOutbox, "Discard", state.ShowingOutbox && !state.OutboxItemBusy));
         }
 
         return entries;

@@ -10,7 +10,18 @@ namespace Mailtide.Core.Store;
 /// </summary>
 internal static class StoreMigrator
 {
-    public const int CurrentVersion = 9;
+    public static int CurrentVersion => Steps.Length;
+
+    private static readonly Func<MailtideDbContext, CancellationToken, Task>[] Steps =
+    [
+        ApplyV1Async, ApplyV2Async, ApplyV3Async, ApplyV4Async, ApplyV5Async,
+        ApplyV6Async, ApplyV7Async, ApplyV8Async, ApplyV9Async, ApplyV10Async, ApplyV11Async,
+        ApplyV12Async, MessageSearchIndex.IndexHtmlSubstringsAsync,
+        (db, ct) => AddColumnIfMissingAsync(db, "Mailboxes", "InitialSyncPending", "INTEGER NOT NULL DEFAULT 0", ct),
+        ApplyV15Async, ApplyV16Async,
+        (db, ct) => AddColumnIfMissingAsync(db, "Messages", "BodyFetched", "INTEGER NOT NULL DEFAULT 0", ct),
+        MessageSearchIndex.RefreshHtmlAsync,
+    ];
 
     public static async Task ApplyAsync(MailtideDbContext db, CancellationToken cancellationToken)
     {
@@ -20,7 +31,13 @@ internal static class StoreMigrator
         await db.Database.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            await ExecuteAsync(
+            // Even INSERT OR IGNORE can execute a future schema's BEFORE
+            // triggers. Do not attempt any writes to a populated checkpoint.
+            await using var inspect = db.Database.GetDbConnection().CreateCommand();
+            inspect.CommandText = "SELECT 1 FROM sqlite_schema WHERE name='SchemaVersion' COLLATE NOCASE";
+            if (await inspect.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is null)
+            {
+                await ExecuteAsync(
                     db,
                     """
                     CREATE TABLE IF NOT EXISTS SchemaVersion (
@@ -29,75 +46,30 @@ internal static class StoreMigrator
                     )
                     """,
                     cancellationToken)
-                .ConfigureAwait(false);
-            await ExecuteAsync(
+                    .ConfigureAwait(false);
+            }
+            var initial = await ReadVersionAsync(db, cancellationToken).ConfigureAwait(false);
+            if (initial is null)
+            {
+                await ExecuteAsync(
                     db,
                     "INSERT OR IGNORE INTO SchemaVersion (Id, Version) VALUES (1, 0)",
                     cancellationToken)
-                .ConfigureAwait(false);
-
-            var version = await ReadVersionAsync(db, cancellationToken).ConfigureAwait(false);
-            if (version < 1)
-            {
-                await ApplyV1Async(db, cancellationToken).ConfigureAwait(false);
-                await SetVersionAsync(db, 1, cancellationToken).ConfigureAwait(false);
-                version = 1;
+                    .ConfigureAwait(false);
             }
 
-            if (version < 2)
+            var version = initial ?? 0;
+            while (version < CurrentVersion)
             {
-                await ApplyV2Async(db, cancellationToken).ConfigureAwait(false);
-                await SetVersionAsync(db, 2, cancellationToken).ConfigureAwait(false);
-                version = 2;
-            }
-
-            if (version < 3)
-            {
-                await ApplyV3Async(db, cancellationToken).ConfigureAwait(false);
-                await SetVersionAsync(db, 3, cancellationToken).ConfigureAwait(false);
-                version = 3;
-            }
-
-            if (version < 4)
-            {
-                await ApplyV4Async(db, cancellationToken).ConfigureAwait(false);
-                await SetVersionAsync(db, 4, cancellationToken).ConfigureAwait(false);
-                version = 4;
-            }
-
-            if (version < 5)
-            {
-                await ApplyV5Async(db, cancellationToken).ConfigureAwait(false);
-                await SetVersionAsync(db, 5, cancellationToken).ConfigureAwait(false);
-                version = 5;
-            }
-
-            if (version < 6)
-            {
-                await ApplyV6Async(db, cancellationToken).ConfigureAwait(false);
-                await SetVersionAsync(db, 6, cancellationToken).ConfigureAwait(false);
-                version = 6;
-            }
-
-            if (version < 7)
-            {
-                await ApplyV7Async(db, cancellationToken).ConfigureAwait(false);
-                await SetVersionAsync(db, 7, cancellationToken).ConfigureAwait(false);
-            }
-
-            if (version < 8)
-            {
-                await ApplyV8Async(db, cancellationToken).ConfigureAwait(false);
-                await SetVersionAsync(db, 8, cancellationToken).ConfigureAwait(false);
-            }
-
-            if (version < 9)
-            {
+                // Re-read under SQLite's writer lock. Another process may have upgraded
+                // this store while we waited. DDL, backfill and checkpoint commit together.
                 await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
-                if (await ReadVersionAsync(db, cancellationToken).ConfigureAwait(false) < 9)
+                version = await ReadVersionAsync(db, cancellationToken).ConfigureAwait(false)
+                    ?? throw new InvalidDataException("The Mailtide store checkpoint is missing.");
+                if (version < CurrentVersion)
                 {
-                    await ApplyV9Async(db, cancellationToken).ConfigureAwait(false);
-                    await SetVersionAsync(db, 9, cancellationToken).ConfigureAwait(false);
+                    await Steps[version](db, cancellationToken).ConfigureAwait(false);
+                    await SetVersionAsync(db, ++version, cancellationToken).ConfigureAwait(false);
                 }
                 await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
             }
@@ -456,8 +428,61 @@ internal static class StoreMigrator
         }
     }
 
-    public static async Task AddColumnIfMissingAsync(
+    // v0.2.0 shipped V2 before Signature was added to V1. A V9 checkpoint
+    // therefore does not prove the column exists. Leave existing values alone.
+    private static Task ApplyV10Async(MailtideDbContext db, CancellationToken cancellationToken) =>
+        AddColumnIfMissingAsync(db, "Accounts", "Signature", "TEXT NULL", cancellationToken);
 
+    private static async Task ApplyV11Async(MailtideDbContext db, CancellationToken cancellationToken)
+    {
+        await AddColumnIfMissingAsync(db, "DraftAttachments", "ContentSha256", "TEXT NULL", cancellationToken)
+            .ConfigureAwait(false);
+        await AddColumnIfMissingAsync(db, "OutboxAttachments", "ContentSha256", "TEXT NULL", cancellationToken)
+            .ConfigureAwait(false);
+        await AddColumnIfMissingAsync(db, "OutboxItems", "AttachmentCount", "INTEGER NULL", cancellationToken)
+            .ConfigureAwait(false);
+        await ExecuteAsync(db, """
+            UPDATE OutboxItems SET AttachmentCount = (
+                SELECT count(*) FROM OutboxAttachments a
+                WHERE a.AccountId=OutboxItems.AccountId AND a.OutboxItemId=OutboxItems.Id)
+            WHERE AttachmentCount IS NULL
+            """, cancellationToken).ConfigureAwait(false);
+    }
+
+    private static Task ApplyV12Async(MailtideDbContext db, CancellationToken cancellationToken) =>
+        ExecuteAsync(db, """
+            CREATE TABLE IF NOT EXISTS PendingFlags (
+                Id TEXT NOT NULL PRIMARY KEY, MessageId TEXT NOT NULL, AccountId TEXT NOT NULL,
+                MailboxId TEXT NOT NULL, UidValidity INTEGER NOT NULL, RemoteId TEXT NOT NULL,
+                Star INTEGER NOT NULL, Value INTEGER NOT NULL, Rejected INTEGER NOT NULL, RetryAfter INTEGER NOT NULL);
+            CREATE UNIQUE INDEX IF NOT EXISTS IX_PendingFlags_MessageId_Star ON PendingFlags(MessageId, Star);
+            CREATE INDEX IF NOT EXISTS IX_PendingFlags_AccountId_MailboxId ON PendingFlags(AccountId, MailboxId);
+            CREATE TRIGGER IF NOT EXISTS Messages_RemoveFlags AFTER DELETE ON Messages
+            BEGIN DELETE FROM PendingFlags WHERE MessageId=old.Id; END;
+            CREATE TRIGGER IF NOT EXISTS Messages_InvalidateFlags AFTER UPDATE OF MailboxId,RemoteId ON Messages
+            WHEN old.MailboxId<>new.MailboxId OR old.RemoteId<>new.RemoteId
+            BEGIN DELETE FROM PendingFlags WHERE MessageId=old.Id; END;
+            """, cancellationToken);
+
+    private static Task ApplyV16Async(MailtideDbContext db, CancellationToken cancellationToken) =>
+        ExecuteAsync(db, """
+            CREATE TABLE IF NOT EXISTS TransferReviews (
+                MessageId TEXT NOT NULL PRIMARY KEY, AccountId TEXT NOT NULL,
+                SourceMailboxId TEXT NOT NULL, DestinationMailboxId TEXT NOT NULL, IsCopy INTEGER NOT NULL);
+            CREATE INDEX IF NOT EXISTS IX_TransferReviews_AccountId ON TransferReviews(AccountId);
+            CREATE TRIGGER IF NOT EXISTS Accounts_RemoveTransferReviews AFTER DELETE ON Accounts
+            BEGIN DELETE FROM TransferReviews WHERE AccountId=old.Id; END;
+            """, cancellationToken);
+
+    private static async Task ApplyV15Async(MailtideDbContext db, CancellationToken cancellationToken)
+    {
+        await AddColumnIfMissingAsync(db, "DraftAttachments", "ContentId", "TEXT NULL", cancellationToken)
+            .ConfigureAwait(false);
+        await AddColumnIfMissingAsync(db, "OutboxAttachments", "ContentId", "TEXT NULL", cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    public static async Task AddColumnIfMissingAsync(
         MailtideDbContext db,
         string table,
         string column,
@@ -476,23 +501,31 @@ internal static class StoreMigrator
             .ConfigureAwait(false);
     }
 
-    public static async Task<int> ReadVersionAsync(MailtideDbContext db, CancellationToken cancellationToken)
+    private static async Task<int?> ReadVersionAsync(MailtideDbContext db, CancellationToken cancellationToken)
     {
         var connection = db.Database.GetDbConnection();
         await using var command = connection.CreateCommand();
         command.Transaction = db.Database.CurrentTransaction?.GetDbTransaction();
-        command.CommandText = "SELECT Version FROM SchemaVersion WHERE Id = 1";
-        var result = await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
-        return result is null or DBNull ? 0 : Convert.ToInt32(result);
+        command.CommandText = "SELECT Id, Version FROM SchemaVersion LIMIT 2";
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false)) return null;
+        if (reader.GetValue(0) is not 1L || reader.GetValue(1) is not long version
+            || version < 0 || version > CurrentVersion || await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            throw new InvalidDataException("Unsupported Mailtide store version. Check the installed application version.");
+        return (int)version;
     }
 
     private static async Task SetVersionAsync(MailtideDbContext db, int version, CancellationToken cancellationToken)
     {
-        await ExecuteAsync(
+        var updated = await ExecuteAsync(
                 db,
                 $"UPDATE SchemaVersion SET Version = {version} WHERE Id = 1",
                 cancellationToken)
             .ConfigureAwait(false);
+        // A trigger can ignore the update or change its value again. Validate
+        // progress inside the migration transaction, before committing the DDL.
+        if (updated != 1 || await ReadVersionAsync(db, cancellationToken).ConfigureAwait(false) != version)
+            throw new InvalidDataException($"The Mailtide store checkpoint did not advance to {version}.");
     }
 
     private static async Task<bool> ColumnExistsAsync(

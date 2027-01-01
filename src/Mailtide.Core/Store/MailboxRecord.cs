@@ -12,5 +12,7 @@ internal sealed class MailboxRecord
 
     public MailboxRole? Role { get; set; }
 
+    public bool InitialSyncPending { get; set; }
+
     public uint UidValidity { get; set; }
 }

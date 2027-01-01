@@ -14,9 +14,24 @@ internal sealed class LoopbackSmtpServer : IAsyncDisposable
     private readonly Task _acceptLoop;
     private readonly string _username;
     private readonly string _password;
-    private readonly bool _rejectAuth;
+    private readonly List<Task> _connections = [];
+    private readonly List<string> _phases = [];
+    private bool _rejectAuth;
     private readonly List<string> _acceptedMessages = [];
+    private readonly List<string[]> _acceptedRecipients = [];
     private readonly object _gate = new();
+    private readonly List<string> _envelopeSenders = [];
+    private int _completeData;
+    private int _internationalEnvelopes;
+
+    public int InternationalEnvelopes => Volatile.Read(ref _internationalEnvelopes);
+
+    public IReadOnlyList<string> EnvelopeSenders
+    {
+        get { lock (_gate) return _envelopeSenders.ToArray(); }
+    }
+
+    public int CompleteData => Volatile.Read(ref _completeData);
 
     private LoopbackSmtpServer(
         TcpListener listener,
@@ -33,6 +48,52 @@ internal sealed class LoopbackSmtpServer : IAsyncDisposable
     }
 
     public int Port { get; }
+
+    public LoopbackAuthentication Authentication { get; } = new();
+
+    public IReadOnlyList<string> Phases
+    {
+        get { lock (_gate) return _phases.ToArray(); }
+    }
+
+    private void Mark(string phase)
+    {
+        // Do not log commands containing authentication material.
+        lock (_gate) _phases.Add(phase);
+    }
+
+    public bool RejectAuthentication { get => _rejectAuth; set => _rejectAuth = value; }
+    public bool CloseAtGreeting { get; set; }
+    public int RejectRecipient { get; set; }
+    public bool DisconnectBeforeData { get; set; }
+    public bool RejectData { get; set; }
+    public bool DisconnectDuringData { get; set; }
+    public string? BrokenReply { get; set; }
+
+    public bool SupportsUtf8 { get; set; }
+
+    public bool DisconnectBeforeRecipient { get; set; }
+
+    public bool RejectMessage { get; set; }
+
+    public bool DropAcknowledgement { get; set; }
+
+    public TaskCompletionSource? ReleaseAcknowledgement { get; set; }
+
+    public TaskCompletionSource Accepted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    public TaskCompletionSource? ReleaseQuit { get; set; }
+
+    public TaskCompletionSource QuitReceived { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    public IReadOnlyList<string[]> AcceptedRecipients
+    {
+        get
+        {
+            lock (_gate)
+                return _acceptedRecipients.ToList();
+        }
+    }
 
     public IReadOnlyList<string> AcceptedMessages
     {
@@ -67,6 +128,9 @@ internal sealed class LoopbackSmtpServer : IAsyncDisposable
         {
         }
 
+        // The accept loop is the sole writer. Observe every handler and
+        // close stalled reads before returning the fixture to its caller.
+        await Task.WhenAll(_connections).ConfigureAwait(false);
         _cts.Dispose();
     }
 
@@ -92,23 +156,40 @@ internal sealed class LoopbackSmtpServer : IAsyncDisposable
                 return;
             }
 
-            _ = Task.Run(() => HandleClientAsync(client), CancellationToken.None);
+            _connections.Add(ServeAsync(client, cancellationToken));
         }
+    }
+
+    private async Task ServeAsync(TcpClient tcp, CancellationToken token)
+    {
+        using var release = token.Register(tcp.Dispose);
+        try
+        {
+            await HandleClientAsync(tcp).ConfigureAwait(false);
+        }
+        catch (IOException) { /* The client may be canceled during any command. */ }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (ObjectDisposedException) when (token.IsCancellationRequested) { }
+        catch (InvalidOperationException) when (token.IsCancellationRequested) { }
     }
 
     private async Task HandleClientAsync(TcpClient tcp)
     {
         using var _ = tcp;
         await using var stream = tcp.GetStream();
-        using var reader = new StreamReader(stream, Encoding.ASCII, detectEncodingFromByteOrderMarks: false, bufferSize: 1024, leaveOpen: true);
+        using var reader = new StreamReader(stream, new UTF8Encoding(false, true), detectEncodingFromByteOrderMarks: false, bufferSize: 1024, leaveOpen: true);
         await using var writer = new StreamWriter(stream, Encoding.ASCII, bufferSize: 1024, leaveOpen: true)
         {
             NewLine = "\r\n",
             AutoFlush = true,
         };
 
+        Mark("connect");
+        if (CloseAtGreeting)
+            return;
         await writer.WriteLineAsync("220 localhost ESMTP").ConfigureAwait(false);
         var data = new StringBuilder();
+        var recipients = new List<string>();
 
         while (true)
         {
@@ -119,12 +200,27 @@ internal sealed class LoopbackSmtpServer : IAsyncDisposable
             }
 
             var upper = line.ToUpperInvariant();
+            if (upper.StartsWith("AUTH ", StringComparison.Ordinal)) Mark("auth");
             if (upper.StartsWith("EHLO", StringComparison.Ordinal) || upper.StartsWith("HELO", StringComparison.Ordinal))
             {
                 await writer.WriteLineAsync("250-localhost").ConfigureAwait(false);
-                await writer.WriteLineAsync("250-AUTH LOGIN PLAIN").ConfigureAwait(false);
+                await writer.WriteLineAsync($"250-AUTH {Authentication.SmtpMechanisms}").ConfigureAwait(false);
+                if (SupportsUtf8)
+                    await writer.WriteLineAsync("250-SMTPUTF8").ConfigureAwait(false);
                 await writer.WriteLineAsync("250-8BITMIME").ConfigureAwait(false);
                 await writer.WriteLineAsync("250 OK").ConfigureAwait(false);
+            }
+            else if (upper.StartsWith("AUTH XOAUTH2", StringComparison.Ordinal))
+            {
+                var valid = await Authentication.AcceptOAuthAsync(line, "334", reader, writer, _username, _password)
+                    .ConfigureAwait(false);
+                await writer.WriteLineAsync(valid && !_rejectAuth
+                    ? "235 Authentication successful"
+                    : "535 Authentication failed").ConfigureAwait(false);
+            }
+            else if (upper.StartsWith("AUTH ", StringComparison.Ordinal) && !Authentication.AllowPassword())
+            {
+                await writer.WriteLineAsync("535 Password authentication disabled").ConfigureAwait(false);
             }
             else if (upper.StartsWith("AUTH PLAIN", StringComparison.Ordinal))
             {
@@ -166,14 +262,43 @@ internal sealed class LoopbackSmtpServer : IAsyncDisposable
                     await writer.WriteLineAsync("235 Authentication successful").ConfigureAwait(false);
                 }
             }
-            else if (upper.StartsWith("MAIL FROM", StringComparison.Ordinal)
-                     || upper.StartsWith("RCPT TO", StringComparison.Ordinal)
-                     || upper == "RSET")
+            else if (upper.StartsWith("MAIL FROM", StringComparison.Ordinal) || upper == "RSET")
             {
+                if (upper.StartsWith("MAIL FROM", StringComparison.Ordinal))
+                {
+                    Mark("mail");
+                    if (line.Contains(" SMTPUTF8", StringComparison.OrdinalIgnoreCase))
+                        Interlocked.Increment(ref _internationalEnvelopes);
+                    lock (_gate) _envelopeSenders.Add(line.Split('<')[1].Split('>')[0]);
+                }
+                recipients.Clear();
+                await writer.WriteLineAsync("250 OK").ConfigureAwait(false);
+            }
+            else if (upper.StartsWith("RCPT TO", StringComparison.Ordinal))
+            {
+                Mark("rcpt");
+                if (DisconnectBeforeRecipient)
+                    return;
+                if (RejectRecipient == recipients.Count + 1)
+                {
+                    Mark("rcpt-550");
+                    await writer.WriteLineAsync("550 No such mailbox").ConfigureAwait(false);
+                    continue;
+                }
+                recipients.Add(line.Split('<')[1].Split('>')[0]);
                 await writer.WriteLineAsync("250 OK").ConfigureAwait(false);
             }
             else if (upper == "DATA")
             {
+                Mark("data");
+                if (DisconnectBeforeData)
+                    return;
+                if (RejectData)
+                {
+                    Mark("data-451");
+                    await writer.WriteLineAsync("451 Try again later").ConfigureAwait(false);
+                    continue;
+                }
                 await writer.WriteLineAsync("354 End data with <CR><LF>.<CR><LF>").ConfigureAwait(false);
                 data.Clear();
                 while (true)
@@ -189,18 +314,51 @@ internal sealed class LoopbackSmtpServer : IAsyncDisposable
                         break;
                     }
 
-                    data.AppendLine(dataLine);
+                    if (DisconnectDuringData && data.Length >= 1024)
+                    {
+                        Mark("partial");
+                        return;
+                    }
+                    data.Append(dataLine.StartsWith("..", StringComparison.Ordinal) ? dataLine[1..] : dataLine)
+                        .Append("\r\n");
                 }
 
+                Mark("terminator");
+                Interlocked.Increment(ref _completeData);
+                if (RejectMessage)
+                {
+                    await writer.WriteLineAsync("554 Rejected for testing").ConfigureAwait(false);
+                    continue;
+                }
                 lock (_gate)
                 {
                     _acceptedMessages.Add(data.ToString());
+                    _acceptedRecipients.Add(recipients.ToArray());
                 }
 
+                Mark("accepted");
+                Accepted.TrySetResult();
+                if (ReleaseAcknowledgement is { } release)
+                    await release.Task.WaitAsync(_cts.Token).ConfigureAwait(false);
+                if (DropAcknowledgement)
+                    return;
+                if (BrokenReply is { } broken)
+                {
+                    Mark("broken");
+                    await writer.WriteAsync(broken).ConfigureAwait(false);
+                    return;
+                }
+                Mark("reply");
                 await writer.WriteLineAsync("250 OK: queued").ConfigureAwait(false);
             }
             else if (upper == "QUIT")
             {
+                QuitReceived.TrySetResult();
+                if (ReleaseQuit is { } held)
+                {
+                    await held.Task.WaitAsync(_cts.Token).ConfigureAwait(false);
+                    return;
+                }
                 await writer.WriteLineAsync("221 Bye").ConfigureAwait(false);
                 return;
             }

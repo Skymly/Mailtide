@@ -10,6 +10,14 @@ public sealed class ThreadRow
 
     public MessageInfo? SearchHit { get; init; }
 
+    // The row ID still identifies the conversation. Its displayed contents and
+    // an exported .eml belong to the Message that opening this result reveals.
+    public MessageInfo? OpenMessage => SearchHit ?? Thread?.Latest;
+
+    public string DisplaySubject => SearchHit is { } hit ? MailShellFormatting.Subject(hit.Subject) : Subject;
+
+    internal int ListingVersion { get; init; }
+
     public OutboxItemInfo? OutboxItem { get; init; }
 
     public required string Sender { get; init; }
@@ -58,7 +66,14 @@ public sealed class ThreadRow
 
     public string CountTip => $"{MessageCount} messages";
 
-    public bool IsFailedOutbox => OutboxItem?.State == OutboxItemState.Failed;
+    public bool IsFailedOutbox => OutboxItem?.NeedsAttention == true;
+
+    public string OutboxBadge => OutboxItem switch
+    {
+        { HistoryDamaged: true } => "Paused",
+        { State: OutboxItemState.Unconfirmed } => "Verify",
+        _ => "Failed",
+    };
 
     public string DateTip =>
         MailShellFormatting.DateTip(SortDate, DateLabel, SizeBytes);

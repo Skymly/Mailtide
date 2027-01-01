@@ -76,6 +76,36 @@ public sealed class SearchMessagesTests
     }
 
     [TestMethod]
+    public async Task Search_negation_and_substrings_cover_visible_HTML_and_attachment_names()
+    {
+        using var fixture = new CoreAppFixture();
+        fixture.Imap.SeedMailboxes(new RemoteMailbox("INBOX", "INBOX", MailboxRole.Inbox) { UidValidity = 8 });
+        var html = Message("1", "Newsletter", "a@example.org", "Plain alternative",
+            "<p class='hiddenattr'>htmlneedle 東京中文郵件 Café</p>") with
+        {
+            Attachments = [new RemoteAttachment("agenda.pdf", "application/pdf", [1])],
+        };
+        var other = Message("2", "Reminder", "b@example.org", "Other");
+        fixture.Imap.SeedMessages("INBOX", html, other);
+        await using var app = await fixture.OpenAppAsync();
+        var account = await app.AddManualAccountAsync(ValidDraft());
+        await app.SyncNowAsync(account.Id);
+        var box = (await app.ListMailboxesAsync(account.Id)).Single().Id;
+        foreach (var query in new[] { "mlnee", "京中文", "中文", "郵", "cafe", "agenda" })
+        {
+            var hit = (await app.SearchMessagesAsync(account.Id, box, query)).Single();
+            Assert.AreEqual("1", hit.RemoteId, query);
+            Assert.AreEqual("2", (await app.SearchUnifiedInboxAsync("-" + query)).Single().RemoteId, query);
+        }
+
+        Assert.IsEmpty(await app.SearchUnifiedInboxAsync("hiddenattr"));
+        Assert.Contains("中文", (await app.SearchUnifiedInboxAsync("中文")).Single().Preview);
+        fixture.Imap.SeedMessages("INBOX", html with { Subject = "Updated" }, other);
+        await app.SyncNowAsync(account.Id);
+        Assert.AreEqual("Updated", (await app.SearchUnifiedInboxAsync("mlnee")).Single().Subject);
+    }
+
+    [TestMethod]
     public async Task Search_preserves_prefix_and_literal_substrings_and_centers_HTML_only_snippets()
     {
         using var fixture = new CoreAppFixture();

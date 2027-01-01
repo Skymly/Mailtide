@@ -16,6 +16,16 @@
     <RunAOTCompilation Condition="'$(Configuration)' == 'Release'">true</RunAOTCompilation>
   </PropertyGroup>
 
+  <!-- Isolate the emulator acceptance harness from production code and data. -->
+  <PropertyGroup Condition="'$(MailtideAndroidSmoke)' == 'true'">
+    <ApplicationId>com.skymly.mailtide.smoke</ApplicationId>
+    <DefineConstants>$(DefineConstants);MAILTIDE_ANDROID_SMOKE</DefineConstants>
+    <EmbedAssembliesIntoApk>true</EmbedAssembliesIntoApk>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(MailtideAndroidSmoke)' == 'true'">
+    <Compile Include="..\..\tests\AndroidSmoke\AndroidLaunchProbe.cs" />
+  </ItemGroup>
+
   <ItemGroup>
     <AndroidResource Include="Icon.png">
       <Link>Resources\drawable\Icon.png</Link>

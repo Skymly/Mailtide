@@ -25,6 +25,7 @@ public sealed class LargeMailboxStoreTests
             "imap.example.org", 993, "smtp.example.org", 587, "test"));
         await app.SyncNowAsync(account.Id);
         Assert.AreEqual(AccountStatus.Idle(), app.GetAccountStatus(account.Id));
+        Assert.Contains("IX_TransferReviews_AccountId", string.Join('\n', plans.Plans.Values.SelectMany(rows => rows)));
         plans.Plans.Clear();
 
         var box = (await app.ListMailboxesAsync(account.Id)).Single(m => m.Role == MailboxRole.Inbox);

@@ -7,6 +7,7 @@ namespace Mailtide.Core;
 public sealed partial class MailtideApp
 {
     private readonly record struct AccountImapEndpoint(
+        Guid AccountId,
         string Host,
         int Port,
         string EmailAddress,
@@ -16,6 +17,7 @@ public sealed partial class MailtideApp
 
     private static AccountImapEndpoint ToImapEndpoint(AccountRecord account) =>
         new(
+            account.Id,
             account.ImapHost,
             account.ImapPort,
             account.EmailAddress,
@@ -23,20 +25,15 @@ public sealed partial class MailtideApp
             account.CredentialKind,
             account.CredentialKind == CredentialKind.OAuth ? RequireOAuthMetadata(account) : null);
 
-    private async Task<(AccountImapEndpoint Endpoint, string? Secret)> BindImapEndpointAsync(
-        AccountRecord account,
-        CancellationToken cancellationToken)
+    private sealed class ImapAuthorization(string secret, Guid generation)
     {
-        var endpoint = ToImapEndpoint(account);
-        var secret = await _auth
-            .RetrieveCredentialSecretAsync(endpoint.CredentialHandle, cancellationToken)
-            .ConfigureAwait(false);
-        return (endpoint, secret);
+        public string Secret { get; } = secret;
+        public Guid Generation { get; } = generation;
     }
 
     private readonly record struct PreparedImap(
         AccountImapEndpoint Endpoint,
-        string ProtocolSecret);
+        ImapAuthorization ProtocolSecret);
 
     private async Task<PreparedImap?> TryPrepareImapAsync(
         Guid accountId,
@@ -45,24 +42,12 @@ public sealed partial class MailtideApp
         bool catchResolveFailures,
         CancellationToken cancellationToken)
     {
-        AccountImapEndpoint endpoint;
-        string? secret;
-        await _dbGate.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
-        {
-            var account = await RequireAccountAsync(accountId, cancellationToken).ConfigureAwait(false);
-            (endpoint, secret) = await BindImapEndpointAsync(account, cancellationToken).ConfigureAwait(false);
-        }
-        finally
-        {
-            _dbGate.Release();
-        }
+        var endpoint = await ReadImapEndpointAsync(accountId, cancellationToken).ConfigureAwait(false);
 
         try
         {
             var protocolSecret = await ResolveImapSecretAsync(
                     endpoint,
-                    secret,
                     reportStatus,
                     accountId,
                     cancellationToken,
@@ -75,21 +60,34 @@ public sealed partial class MailtideApp
 
             return new PreparedImap(endpoint, protocolSecret);
         }
-        catch (Exception ex) when (catchResolveFailures && ex is not OperationCanceledException)
+        catch (Exception ex) when (catchResolveFailures && (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested))
         {
             SetStatus(accountId, MapSyncError(ex));
             return null;
         }
     }
 
-    private async Task<string?> ResolveImapSecretAsync(
+    private async Task<AccountImapEndpoint> ReadImapEndpointAsync(Guid accountId, CancellationToken ct)
+    {
+        await _dbGate.WaitAsync(ct).ConfigureAwait(false);
+        try { return ToImapEndpoint(await RequireAccountAsync(accountId, ct).ConfigureAwait(false)); }
+        finally { _dbGate.Release(); }
+    }
+
+    private async Task<ImapAuthorization?> ResolveImapSecretAsync(
         AccountImapEndpoint endpoint,
-        string? secret,
         bool reportStatus,
         Guid accountId,
         CancellationToken cancellationToken,
         bool invalidateOnAuthFailure = true)
     {
+        // A keyring prompt can outlive the Account. Never hold the shared database
+        // gate across the prompt or OAuth refresh, and recheck before using the result.
+        var generation = await _auth.ReadGenerationAsync(endpoint.CredentialHandle, cancellationToken)
+            .ConfigureAwait(false);
+        var secret = await _auth.RetrieveCredentialSecretAsync(endpoint.CredentialHandle, cancellationToken)
+            .ConfigureAwait(false);
+        await CheckBindingAsync().ConfigureAwait(false);
         if (secret is null)
         {
             if (reportStatus)
@@ -107,8 +105,12 @@ public sealed partial class MailtideApp
                 secret,
                 endpoint.CredentialHandle,
                 invalidateOnAuthFailure: invalidateOnAuthFailure,
-                cancellationToken)
+                cancellationToken,
+                CheckBindingAsync)
             .ConfigureAwait(false);
+
+        if (endpoint.CredentialKind == CredentialKind.OAuth)
+            await CheckBindingAsync().ConfigureAwait(false);
 
         if (protocolSecret is null)
         {
@@ -121,38 +123,58 @@ public sealed partial class MailtideApp
             throw new InvalidOperationException(AuthenticationFailedMessage);
         }
 
-        return protocolSecret;
+        if (generation != await _auth.ReadGenerationAsync(endpoint.CredentialHandle, cancellationToken)
+                .ConfigureAwait(false))
+            throw new InvalidOperationException("Sign-in changed while preparing IMAP. Retry the operation.");
+        return new ImapAuthorization(protocolSecret, generation);
+
+        async Task CheckBindingAsync()
+        {
+            var current = await ReadImapEndpointAsync(accountId, cancellationToken).ConfigureAwait(false);
+            if (current != endpoint)
+                throw new InvalidOperationException("Account changed while preparing IMAP. Retry the operation.");
+        }
     }
 
     private Task UsingImapClientAsync(
         AccountImapEndpoint endpoint,
-        string protocolSecret,
+        ImapAuthorization protocolSecret,
         Func<IImapClient, Task> action,
+        CancellationToken cancellationToken) =>
+        UsingImapClientAsync(endpoint, protocolSecret, (client, _) => action(client), cancellationToken,
+            ImapSessionPool.Kind.Command);
+
+    private Task UsingImapClientAsync(
+        AccountImapEndpoint endpoint,
+        ImapAuthorization protocolSecret,
+        Func<IImapClient, CancellationToken, Task> action,
         CancellationToken cancellationToken,
-        ImapSessionPool.Kind kind = ImapSessionPool.Kind.Command) =>
+        ImapSessionPool.Kind kind) =>
         _imapSessions.UseAsync(
             kind,
             endpoint.Host,
             endpoint.Port,
             endpoint.EmailAddress,
-            protocolSecret,
+            protocolSecret.Secret,
             action,
-            cancellationToken);
+            cancellationToken,
+            endpoint.CredentialKind,
+            endpoint.AccountId,
+            protocolSecret.Generation);
 
     private async Task UsingAuthenticatedImapAsync(
+        Guid accountId,
         AccountImapEndpoint endpoint,
-        string? secret,
-        Func<IImapClient, Task> action,
+        Func<IImapClient, CancellationToken, Task> action,
         CancellationToken cancellationToken)
     {
         var protocolSecret = await ResolveImapSecretAsync(
                 endpoint,
-                secret,
                 reportStatus: false,
-                accountId: default,
+                accountId,
                 cancellationToken)
             .ConfigureAwait(false);
-        await UsingImapClientAsync(endpoint, protocolSecret!, action, cancellationToken)
+        await UsingImapClientAsync(endpoint, protocolSecret!, action, cancellationToken, ImapSessionPool.Kind.Command)
             .ConfigureAwait(false);
     }
 }

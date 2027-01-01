@@ -1,4 +1,5 @@
-using System.Collections.Concurrent;
+using System.Security.Cryptography;
+using System.Text;
 using Mailtide.Core.Security;
 
 namespace Mailtide.Core.Auth;
@@ -11,12 +12,13 @@ internal sealed class AccountCredentialAuth
 {
     private readonly IOAuthClient _oauthClient;
     private readonly ISecureStorage _secureStorage;
-    private readonly ConcurrentDictionary<string, SemaphoreSlim> _refreshGates = new(StringComparer.Ordinal);
+    private readonly string _appDataDirectory;
 
-    public AccountCredentialAuth(IOAuthClient oauthClient, ISecureStorage secureStorage)
+    public AccountCredentialAuth(IOAuthClient oauthClient, ISecureStorage secureStorage, string appDataDirectory)
     {
         _oauthClient = oauthClient;
         _secureStorage = secureStorage;
+        _appDataDirectory = appDataDirectory;
     }
 
     public async Task<OAuthAuthorizationResult> ObtainAsync(
@@ -44,17 +46,40 @@ internal sealed class AccountCredentialAuth
     public async Task StoreRefreshSecretAsync(
         string credentialHandle,
         string refreshSecret,
-        CancellationToken cancellationToken) =>
-        await _secureStorage
-            .StoreSecretAsync(credentialHandle, refreshSecret, cancellationToken)
-            .ConfigureAwait(false);
+        CancellationToken cancellationToken)
+    {
+        using var lease = await AcquireChangeAsync(credentialHandle, cancellationToken).ConfigureAwait(false);
+        await _secureStorage.StoreSecretAsync(credentialHandle, refreshSecret, cancellationToken).ConfigureAwait(false);
+    }
 
     public async Task DeleteCredentialSecretAsync(
         string credentialHandle,
-        CancellationToken cancellationToken) =>
-        await _secureStorage
-            .DeleteSecretAsync(credentialHandle, cancellationToken)
-            .ConfigureAwait(false);
+        CancellationToken cancellationToken)
+    {
+        using var lease = await AcquireChangeAsync(credentialHandle, cancellationToken).ConfigureAwait(false);
+        await _secureStorage.DeleteSecretAsync(credentialHandle, cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<Guid> ReadGenerationAsync(string credentialHandle, CancellationToken ct)
+    {
+        using var lease = await AcquireAsync(credentialHandle, "credential", ct).ConfigureAwait(false);
+        return MailtideApp.ReadGeneration(lease);
+    }
+
+    public async Task<FileStream> AcquireChangeAsync(string credentialHandle, CancellationToken ct)
+    {
+        var lease = await AcquireAsync(credentialHandle, "credential", ct).ConfigureAwait(false);
+        try
+        {
+            MailtideApp.RenewGeneration(lease);
+            return lease;
+        }
+        catch
+        {
+            lease.Dispose();
+            throw;
+        }
+    }
 
     public Task<string?> RetrieveCredentialSecretAsync(
         string credentialHandle,
@@ -64,85 +89,73 @@ internal sealed class AccountCredentialAuth
     /// <summary>
     /// Returns a usable access token, or null when the OAuth Credential is invalid
     /// (caller should surface re-sign-in). Non-auth failures propagate.
-    /// Re-reads and persists rotated refresh Credentials under a per-handle gate so
-    /// concurrent IDLE/sync/send cannot replay a retired refresh secret.
+    /// Only one window may exchange a particular refresh secret at a time.
+    /// A user can still remove or reauthorize the Account while the IdP is busy.
     /// </summary>
     public async Task<string?> GetAccessTokenAsync(
         OAuthTokenMetadata metadata,
         string credentialHandle,
         bool invalidateOnAuthFailure,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Func<Task>? checkBinding = null)
     {
-        var gate = _refreshGates.GetOrAdd(credentialHandle, static _ => new SemaphoreSlim(1, 1));
-        await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        using var exchange = await AcquireAsync(credentialHandle, "refresh", cancellationToken).ConfigureAwait(false);
+        string? original;
+        Guid generation;
+        using (var read = await AcquireAsync(credentialHandle, "credential", cancellationToken).ConfigureAwait(false))
+        {
+            generation = MailtideApp.ReadGeneration(read);
+            if (checkBinding is not null) await checkBinding().ConfigureAwait(false);
+            original = await RetrieveCredentialSecretAsync(credentialHandle, cancellationToken)
+                .ConfigureAwait(false);
+        }
+        if (string.IsNullOrWhiteSpace(original)) return null;
+
+        OAuthAccessTokenResult? result;
         try
         {
-            var refreshSecret = await RetrieveCredentialSecretAsync(credentialHandle, cancellationToken)
+            result = await _oauthClient.RefreshAsync(new OAuthRefreshRequest(original, metadata), cancellationToken)
                 .ConfigureAwait(false);
-            if (string.IsNullOrWhiteSpace(refreshSecret))
-            {
-                return null;
-            }
-
-            try
-            {
-                var result = await _oauthClient
-                    .RefreshAsync(new OAuthRefreshRequest(refreshSecret, metadata), cancellationToken)
-                    .ConfigureAwait(false);
-
-                if (string.IsNullOrWhiteSpace(result.AccessToken))
-                {
-                    await InvalidateIfCurrentAsync(
-                            credentialHandle,
-                            refreshSecret,
-                            invalidateOnAuthFailure,
-                            cancellationToken)
-                        .ConfigureAwait(false);
-                    return null;
-                }
-
-                if (!string.IsNullOrWhiteSpace(result.RefreshSecret)
-                    && !string.Equals(result.RefreshSecret, refreshSecret, StringComparison.Ordinal))
-                {
-                    await StoreRefreshSecretAsync(credentialHandle, result.RefreshSecret, cancellationToken)
-                        .ConfigureAwait(false);
-                }
-
-                return result.AccessToken;
-            }
-            catch (OAuthAuthenticationException)
-            {
-                await InvalidateIfCurrentAsync(
-                        credentialHandle,
-                        refreshSecret,
-                        invalidateOnAuthFailure,
-                        cancellationToken)
-                    .ConfigureAwait(false);
-                return null;
-            }
+            if (string.IsNullOrWhiteSpace(result?.AccessToken))
+                throw new IOException("The OAuth service did not return an access token.");
         }
-        finally
+        catch (OAuthAuthenticationException)
         {
-            gate.Release();
+            result = null;
         }
+
+        // A successful rotation may already have retired the original. Finish
+        // its local write before observing cancellation, but never resurrect a
+        // removed Credential or issue an access token for a superseded login.
+        bool rotated = !string.IsNullOrWhiteSpace(result?.RefreshSecret) && result.RefreshSecret != original;
+        var commit = rotated ? CancellationToken.None : cancellationToken;
+        using var lease = await AcquireAsync(credentialHandle, "credential", commit).ConfigureAwait(false);
+        if (MailtideApp.ReadGeneration(lease) != generation) return null;
+        var current = await RetrieveCredentialSecretAsync(credentialHandle, commit).ConfigureAwait(false);
+        if (current != original) return null;
+        if (result is null)
+        {
+            if (invalidateOnAuthFailure)
+                await _secureStorage.DeleteSecretAsync(credentialHandle, commit).ConfigureAwait(false);
+            return null;
+        }
+        if (rotated)
+            await _secureStorage.StoreSecretAsync(credentialHandle, result.RefreshSecret!, commit).ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
+        return result.AccessToken;
     }
 
-    private async Task InvalidateIfCurrentAsync(
-        string credentialHandle,
-        string refreshSecret,
-        bool invalidateOnAuthFailure,
-        CancellationToken cancellationToken)
+    private async Task<FileStream> AcquireAsync(string handle, string operation, CancellationToken ct)
     {
-        if (!invalidateOnAuthFailure)
+        // Handles can be legacy strings with path separators or colons.
+        // Lock names depend only on the handle, never on a secret.
+        var id = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(handle)));
+        var path = Path.Combine(_appDataDirectory, $".{operation}-{id}.lock");
+        while (true)
         {
-            return;
-        }
-
-        var current = await RetrieveCredentialSecretAsync(credentialHandle, cancellationToken)
-            .ConfigureAwait(false);
-        if (string.Equals(current, refreshSecret, StringComparison.Ordinal))
-        {
-            await DeleteCredentialSecretAsync(credentialHandle, cancellationToken).ConfigureAwait(false);
+            ct.ThrowIfCancellationRequested();
+            if (MailtideApp.TryAcquireLease(path) is { } lease) return lease;
+            await Task.Delay(25, ct).ConfigureAwait(false);
         }
     }
 

@@ -13,4 +13,8 @@ internal sealed class DraftAttachmentRecord
     public required string ContentType { get; set; }
 
     public required string BlobRelativePath { get; set; }
+
+    public string? ContentId { get; set; }
+
+    public string? ContentSha256 { get; set; }
 }

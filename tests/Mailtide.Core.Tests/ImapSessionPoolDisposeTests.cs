@@ -1,10 +1,104 @@
 using Mailtide.Core.Imap;
+using Mailtide.Core.Tests.Protocol;
 
 namespace Mailtide.Core.Tests;
 
 [TestClass]
 public sealed class ImapSessionPoolDisposeTests
 {
+    [TestMethod]
+    public async Task Client_shutdown_does_not_wait_for_a_silent_logout_peer()
+    {
+        await using var server = LoopbackImapServer.Start([]);
+        server.ReleaseLogout = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var client = new MailKitImapClientFactory().Create();
+        await client.ConnectAndAuthenticateAsync("127.0.0.1", server.Port, "alice@example.com", "s3cret-password");
+        var closing = client.DisposeAsync().AsTask();
+        try
+        {
+            await server.LogoutReceived.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            await closing.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+        finally
+        {
+            server.ReleaseLogout.TrySetResult();
+            await closing;
+        }
+    }
+
+    [TestMethod]
+    public async Task All_sessions_begin_shutdown_before_waiting_for_one_to_finish()
+    {
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var count = 0;
+        await using var pool = new ImapSessionPool(new HangImapFactory(async () =>
+        {
+            if (Interlocked.Increment(ref count) == 6) started.TrySetResult();
+            await release.Task;
+        }));
+        for (var i = 0; i < 3; ++i)
+        {
+            await pool.UseCommandAsync("127.0.0.1", 143, $"{i}@example.invalid", "stub",
+                _ => Task.CompletedTask, CancellationToken.None);
+            await pool.UseIdleAsync("127.0.0.1", 143, $"{i}@example.invalid", "stub",
+                _ => Task.CompletedTask, CancellationToken.None);
+        }
+
+        var closing = pool.DisposeAsync().AsTask();
+        try
+        {
+            await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.IsFalse(closing.IsCompleted);
+        }
+        finally
+        {
+            release.TrySetResult();
+            await closing;
+        }
+        Assert.AreEqual(6, count);
+    }
+
+    [TestMethod]
+    public async Task Late_completion_after_shutdown_releases_the_session_once_and_rejects_new_work()
+    {
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var dropped = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var count = 0;
+        await using var pool = new ImapSessionPool(new HangImapFactory(() =>
+        {
+            Interlocked.Increment(ref count);
+            dropped.TrySetResult();
+            return Task.CompletedTask;
+        }));
+        var idle = pool.UseIdleAsync("127.0.0.1", 143, "late@example.invalid", "stub", async _ =>
+        {
+            entered.TrySetResult();
+            await release.Task;
+        }, CancellationToken.None);
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var queued = pool.UseIdleAsync("127.0.0.1", 143, "late@example.invalid", "stub",
+            _ => throw new AssertFailedException("Queued work ran during shutdown."), CancellationToken.None);
+        try
+        {
+            var closing = pool.DisposeAsync().AsTask();
+            await Assert.ThrowsAsync<OperationCanceledException>(() => queued.WaitAsync(TimeSpan.FromSeconds(5)));
+            await Task.WhenAll(closing, pool.DisposeAsync().AsTask()).WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.IsFalse(dropped.Task.IsCompleted);
+        }
+        finally
+        {
+            release.TrySetResult();
+            await idle;
+        }
+        await dropped.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.AreEqual(1, count);
+        await Assert.ThrowsAsync<ObjectDisposedException>(() =>
+            pool.UseIdleAsync("127.0.0.1", 143, "late@example.invalid", "stub",
+                _ => Task.CompletedTask, CancellationToken.None));
+    }
+
     [TestMethod]
     public async Task DisposeAsync_does_not_wait_forever_for_an_in_flight_Idle()
     {
@@ -29,12 +123,12 @@ public sealed class ImapSessionPoolDisposeTests
         _ = idle;
     }
 
-    private sealed class HangImapFactory : IImapClientFactory
+    private sealed class HangImapFactory(Func<Task>? onDispose = null) : IImapClientFactory
     {
-        public IImapClient Create() => new HangImapClient();
+        public IImapClient Create() => new HangImapClient(onDispose);
     }
 
-    private sealed class HangImapClient : IImapClient
+    private sealed class HangImapClient(Func<Task>? onDispose) : IImapClient
     {
         public Task ConnectAndAuthenticateAsync(
             string host,
@@ -129,6 +223,6 @@ public sealed class ImapSessionPoolDisposeTests
             CancellationToken cancellationToken = default) =>
             Task.CompletedTask;
 
-        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+        public ValueTask DisposeAsync() => onDispose is null ? ValueTask.CompletedTask : new(onDispose());
     }
 }

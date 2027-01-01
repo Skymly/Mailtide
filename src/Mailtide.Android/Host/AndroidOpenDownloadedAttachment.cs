@@ -42,9 +42,10 @@ internal sealed class AndroidOpenDownloadedAttachment : IOpenDownloadedAttachmen
                 throw new OpenAttachmentException("Could not open the attachment.");
             }
 
-            file = new Java.IO.File(dir, uniqueName);
-            await System.IO.File.WriteAllBytesAsync(file.AbsolutePath, content.ToArray(), cancellationToken)
-                .ConfigureAwait(false);
+            var target = new Java.IO.File(dir, uniqueName);
+            await FileOutput.WriteNewAsync(target.AbsolutePath,
+                (stream, token) => stream.WriteAsync(content, token).AsTask(), cancellationToken).ConfigureAwait(false);
+            file = target;
             cancellationToken.ThrowIfCancellationRequested();
 
             var authority = $"{_context.PackageName}.fileprovider";

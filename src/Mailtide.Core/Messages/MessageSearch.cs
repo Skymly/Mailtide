@@ -61,7 +61,56 @@ public static class MessageSearch
         long? SmallerThan = null,
         bool FromMe = false,
         bool ToMe = false,
-        string? InMailboxContains = null);
+        string? InMailboxContains = null)
+    {
+        // The scalar properties above describe the last chip of a given kind
+        // for existing UI callers. Evaluation must keep every field predicate.
+        internal bool MatchesFlags(bool flagged, bool read, bool attachment) =>
+            (!FlaggedOnly || flagged) && (!NotFlagged || !flagged)
+            && (!UnreadOnly || !read) && (!ReadOnly || read)
+            && (!AttachmentOnly || attachment) && (!WithoutAttachment || !attachment);
+
+        internal IReadOnlyList<FieldTerm> Fields { get; init; } = [];
+        internal IReadOnlyList<DateTerm> Dates { get; init; } = [];
+        internal IReadOnlyList<SizeTerm> Sizes { get; init; } = [];
+        internal IReadOnlyList<ScopeTerm> Scopes { get; init; } = [];
+        public bool HasExclusions => Fields.Any(f => f.Negated) || Dates.Any(d => d.Negated)
+            || Sizes.Any(s => s.Negated) || Scopes.Any(s => s.Negated);
+    }
+
+    internal sealed record ScopeTerm(MailboxRole? Role, string? Name, bool Negated)
+    {
+        public bool Anywhere => Role is null && Name is null;
+    }
+
+    internal sealed record DateTerm(DateTimeOffset? Start, DateTimeOffset? End, bool Negated)
+    {
+        public bool Matches(DateTimeOffset received) =>
+            ((Start is null || received >= Start) && (End is null || received < End)) != Negated;
+    }
+
+    internal sealed record SizeTerm(long Bytes, bool Larger, bool Negated)
+    {
+        public bool Matches(long size) => (Larger ? size > Bytes : size < Bytes) != Negated;
+    }
+
+    internal enum SearchField { From, To, Cc, Bcc, Subject, Filename, MessageId }
+
+    internal sealed record FieldTerm(SearchField Field, string Value, bool Negated)
+    {
+        public bool IsSelf => Field is SearchField.From or SearchField.To or SearchField.Cc or SearchField.Bcc
+            && IsMeToken(Value);
+
+        public bool MatchesSelf(bool from, bool to, bool cc, bool bcc) =>
+            (Field switch
+            {
+                SearchField.From => from,
+                SearchField.To => to || cc || bcc,
+                SearchField.Cc => cc,
+                SearchField.Bcc => bcc,
+                _ => throw new InvalidOperationException("Invalid identity field."),
+            }) != Negated;
+    }
 
     public static bool Matches(
         bool isFlagged,
@@ -102,70 +151,30 @@ public static class MessageSearch
         }
 
         var parsed = Parse(query);
-        if (parsed.FlaggedOnly && !isFlagged)
-        {
-            return false;
-        }
+        if (!parsed.MatchesFlags(isFlagged, isRead, hasAttachment)) return false;
 
-        if (parsed.NotFlagged && isFlagged)
+        foreach (var term in parsed.Fields)
         {
-            return false;
-        }
+            if (term.IsSelf)
+            {
+                if (!term.MatchesSelf(ContainsSelf(fromAddress, selfAddresses), ContainsSelf(toAddresses, selfAddresses),
+                        ContainsSelf(ccAddresses, selfAddresses), ContainsSelf(bccAddresses, selfAddresses)))
+                    return false;
+                continue;
+            }
 
-        if (parsed.UnreadOnly && isRead)
-        {
-            return false;
-        }
-
-        if (parsed.ReadOnly && !isRead)
-        {
-            return false;
-        }
-
-        if (parsed.AttachmentOnly && !hasAttachment)
-        {
-            return false;
-        }
-
-        if (parsed.WithoutAttachment && hasAttachment)
-        {
-            return false;
-        }
-
-        if (!string.IsNullOrEmpty(parsed.FromExclude)
-            && ContainsIgnoreCase(fromAddress, parsed.FromExclude))
-        {
-            return false;
-        }
-
-        if (!string.IsNullOrEmpty(parsed.ToExclude)
-            && ContainsIgnoreCase(toAddresses, parsed.ToExclude))
-        {
-            return false;
-        }
-
-        if (!string.IsNullOrEmpty(parsed.CcExclude)
-            && ContainsIgnoreCase(ccAddresses, parsed.CcExclude))
-        {
-            return false;
-        }
-
-        if (!string.IsNullOrEmpty(parsed.BccExclude)
-            && ContainsIgnoreCase(bccAddresses, parsed.BccExclude))
-        {
-            return false;
-        }
-
-        if (!string.IsNullOrEmpty(parsed.SubjectExclude)
-            && ContainsIgnoreCase(subject, parsed.SubjectExclude))
-        {
-            return false;
-        }
-
-        if (!string.IsNullOrEmpty(parsed.FilenameExclude)
-            && ContainsAnyIgnoreCase(attachmentNames, parsed.FilenameExclude))
-        {
-            return false;
+            var matches = term.Field switch
+            {
+                SearchField.From => ContainsIgnoreCase(fromAddress, term.Value),
+                SearchField.To => ContainsIgnoreCase(toAddresses, term.Value),
+                SearchField.Cc => ContainsIgnoreCase(ccAddresses, term.Value),
+                SearchField.Bcc => ContainsIgnoreCase(bccAddresses, term.Value),
+                SearchField.Subject => ContainsIgnoreCase(subject, term.Value),
+                SearchField.Filename => ContainsAnyIgnoreCase(attachmentNames, term.Value),
+                SearchField.MessageId => MatchesMessageId(internetMessageId, term.Value),
+                _ => throw new InvalidOperationException("Unknown search field."),
+            };
+            if (matches == term.Negated) return false;
         }
 
         if (parsed.TextExcludes is { Count: > 0 } excludes)
@@ -183,70 +192,7 @@ public static class MessageSearch
             }
         }
 
-        if (!string.IsNullOrEmpty(parsed.FilenameContains)
-            && !ContainsAnyIgnoreCase(attachmentNames, parsed.FilenameContains))
-        {
-            return false;
-        }
-
-        if (!string.IsNullOrEmpty(parsed.FromContains)
-            && !ContainsIgnoreCase(fromAddress, parsed.FromContains))
-        {
-            return false;
-        }
-
-        if (!string.IsNullOrEmpty(parsed.ToContains)
-            && !ContainsIgnoreCase(toAddresses, parsed.ToContains))
-        {
-            return false;
-        }
-
-        if (!string.IsNullOrEmpty(parsed.CcContains)
-            && !ContainsIgnoreCase(ccAddresses, parsed.CcContains))
-        {
-            return false;
-        }
-
-        if (!string.IsNullOrEmpty(parsed.BccContains)
-            && !ContainsIgnoreCase(bccAddresses, parsed.BccContains))
-        {
-            return false;
-        }
-
-        if (!string.IsNullOrEmpty(parsed.SubjectContains)
-            && !ContainsIgnoreCase(subject, parsed.SubjectContains))
-        {
-            return false;
-        }
-
-        if (!string.IsNullOrEmpty(parsed.MessageIdContains)
-            && !MatchesMessageId(internetMessageId, parsed.MessageIdContains))
-        {
-            return false;
-        }
-
-        if (parsed.FromMe && !ContainsSelf(fromAddress, selfAddresses))
-        {
-            return false;
-        }
-
-        if (parsed.ToMe
-            && !ContainsSelf(toAddresses, selfAddresses)
-            && !ContainsSelf(ccAddresses, selfAddresses)
-            && !ContainsSelf(bccAddresses, selfAddresses))
-        {
-            return false;
-        }
-
-        if (parsed.LargerThan is { } larger && sizeBytes <= larger)
-        {
-            return false;
-        }
-
-        if (parsed.SmallerThan is { } smaller && sizeBytes >= smaller)
-        {
-            return false;
-        }
+        if (parsed.Sizes.Any(size => !size.Matches(sizeBytes))) return false;
 
         if (string.IsNullOrEmpty(parsed.Text))
         {
@@ -288,6 +234,8 @@ public static class MessageSearch
             || parsed.MessageIdContains is not null
             || parsed.LargerThan is not null
             || parsed.SmallerThan is not null
+            || parsed.HasExclusions
+            || parsed.Fields.Count > 0
             || parsed.FromMe
             || parsed.ToMe
             || parsed.InMailboxContains is not null
@@ -511,31 +459,16 @@ public static class MessageSearch
         var failedOnly = false;
         var readOnly = false;
         var attachmentOnly = false;
-        string? fromContains = null;
-        string? toContains = null;
-        string? ccContains = null;
-        string? bccContains = null;
-        string? subjectContains = null;
-        string? filenameContains = null;
-        string? fromExclude = null;
-        string? toExclude = null;
-        string? ccExclude = null;
-        string? bccExclude = null;
-        string? subjectExclude = null;
-        string? filenameExclude = null;
+        var fields = new List<FieldTerm>();
+        string? Last(SearchField field, bool exclude = false) =>
+            fields.LastOrDefault(f => f.Field == field && f.Negated == exclude && !f.IsSelf)?.Value;
         var withoutAttachment = false;
         var notFlagged = false;
         var textExcludes = new List<string>();
-        DateTimeOffset? afterUtc = null;
-        DateTimeOffset? beforeUtc = null;
-        MailboxRole? inRole = null;
-        var inAnywhere = false;
-        string? inMailboxContains = null;
-        string? messageIdContains = null;
-        var fromMe = false;
-        var toMe = false;
-        long? largerThan = null;
-        long? smallerThan = null;
+        var dates = new List<DateTerm>();
+        var sizes = new List<SizeTerm>();
+        var scopes = new List<ScopeTerm>();
+        var now = DateTimeOffset.UtcNow;
         var textParts = new List<string>();
         foreach (var rawToken in Tokenize(query))
         {
@@ -610,270 +543,41 @@ public static class MessageSearch
                 continue;
             }
 
-            if (TryPrefix(token, FromOperatorPrefix, out var from))
+            if (TryField(token, negated, out var field))
             {
-                if (IsMeToken(from))
-                {
-                    if (!negated)
-                    {
-                        fromMe = true;
-                    }
-
-                    continue;
-                }
-
-                if (negated)
-                {
-                    fromExclude = from;
-                }
-                else
-                {
-                    fromContains = from;
-                }
-
-                continue;
-            }
-
-            if (TryPrefix(token, ToOperatorPrefix, out var to))
-            {
-                if (IsMeToken(to))
-                {
-                    if (!negated)
-                    {
-                        toMe = true;
-                    }
-
-                    continue;
-                }
-
-                if (negated)
-                {
-                    toExclude = to;
-                }
-                else
-                {
-                    toContains = to;
-                }
-
-                continue;
-            }
-
-            if (TryPrefix(token, CcOperatorPrefix, out var cc))
-            {
-                if (IsMeToken(cc))
-                {
-                    if (!negated)
-                    {
-                        toMe = true;
-                    }
-
-                    continue;
-                }
-
-                if (negated)
-                {
-                    ccExclude = cc;
-                }
-                else
-                {
-                    ccContains = cc;
-                }
-
-                continue;
-            }
-
-            if (TryPrefix(token, BccOperatorPrefix, out var bcc))
-            {
-                if (IsMeToken(bcc))
-                {
-                    if (!negated)
-                    {
-                        toMe = true;
-                    }
-
-                    continue;
-                }
-
-                if (negated)
-                {
-                    bccExclude = bcc;
-                }
-                else
-                {
-                    bccContains = bcc;
-                }
-
-                continue;
-            }
-
-            if (TryPrefix(token, SubjectOperatorPrefix, out var subject))
-            {
-                if (negated)
-                {
-                    subjectExclude = subject;
-                }
-                else
-                {
-                    subjectContains = subject;
-                }
-
+                fields.Add(field);
                 continue;
             }
 
             if (TryPrefix(token, AfterOperatorPrefix, out var afterText)
                 && TryParseDate(afterText, out var after))
-            {
-                if (!negated)
-                {
-                    afterUtc = after;
-                }
-
-                continue;
-            }
-
-            if (TryPrefix(token, BeforeOperatorPrefix, out var beforeText)
+                dates.Add(new(after, null, negated));
+            else if (TryPrefix(token, BeforeOperatorPrefix, out var beforeText)
                 && TryParseDate(beforeText, out var before))
-            {
-                if (!negated)
-                {
-                    beforeUtc = before;
-                }
-
-                continue;
-            }
-
-            if (TryPrefix(token, OlderThanOperatorPrefix, out var olderText)
-                && TryParseRelativeAge(olderText, out var older))
-            {
-                if (!negated)
-                {
-                    beforeUtc = DateTimeOffset.UtcNow - older;
-                }
-
-                continue;
-            }
-
-            if (TryPrefix(token, NewerThanOperatorPrefix, out var newerText)
-                && TryParseRelativeAge(newerText, out var newer))
-            {
-                if (!negated)
-                {
-                    afterUtc = DateTimeOffset.UtcNow - newer;
-                }
-
-                continue;
-            }
-
-            if (TryPrefix(token, OnOperatorPrefix, out var onText)
+                dates.Add(new(null, before, negated));
+            else if (TryPrefix(token, OlderThanOperatorPrefix, out var olderText)
+                && TryParseRelativeAge(olderText, out var older) && older <= now - DateTimeOffset.MinValue)
+                dates.Add(new(null, now - older, negated));
+            else if (TryPrefix(token, NewerThanOperatorPrefix, out var newerText)
+                && TryParseRelativeAge(newerText, out var newer) && newer <= now - DateTimeOffset.MinValue)
+                dates.Add(new(now - newer, null, negated));
+            else if (TryPrefix(token, OnOperatorPrefix, out var onText)
                 && TryParseDateRange(onText, out var onStart, out var onEnd))
-            {
-                if (!negated)
-                {
-                    afterUtc = onStart;
-                    beforeUtc = onEnd;
-                }
-
-                continue;
-            }
-
-            if (TryPrefix(token, Rfc822MessageIdOperatorPrefix, out var messageId)
-                || TryPrefix(token, MessageIdOperatorPrefix, out messageId))
-            {
-                if (!negated)
-                {
-                    messageIdContains = messageId;
-                }
-
-                continue;
-            }
-
-            if ((TryPrefix(token, LargerOperatorPrefix, out var largerText)
+                dates.Add(new(onStart, onEnd, negated));
+            else if ((TryPrefix(token, LargerOperatorPrefix, out var largerText)
                     || TryPrefix(token, SizeOperatorPrefix, out largerText))
                 && TryParseByteSize(largerText, out var larger))
-            {
-                if (!negated)
-                {
-                    largerThan = larger;
-                }
-
-                continue;
-            }
-
-            if (TryPrefix(token, SmallerOperatorPrefix, out var smallerText)
+                sizes.Add(new(larger, true, negated));
+            else if (TryPrefix(token, SmallerOperatorPrefix, out var smallerText)
                 && TryParseByteSize(smallerText, out var smaller))
-            {
-                if (!negated)
-                {
-                    smallerThan = smaller;
-                }
-
-                continue;
-            }
-
-            if (TryPrefix(token, InOperatorPrefix, out var inText)
-                || TryPrefix(token, LabelOperatorPrefix, out inText))
-            {
-                if (IsAnywhereMailbox(inText))
-                {
-                    if (!negated)
-                    {
-                        inAnywhere = true;
-                    }
-
-                    continue;
-                }
-
-                if (TryParseMailboxRole(inText, out var role))
-                {
-                    if (!negated)
-                    {
-                        inRole = role;
-                    }
-
-                    continue;
-                }
-
-                if (!negated)
-                {
-                    inMailboxContains = inText;
-                }
-
-                continue;
-            }
-
-            if (TryPrefix(token, "is:", out var isValue)
-                && TryParseMailboxRole(isValue, out var isRole))
-            {
-                if (!negated)
-                {
-                    inRole = isRole;
-                }
-
-                continue;
-            }
-
-            if (TryPrefix(token, FilenameOperatorPrefix, out var filename)
-                || TryPrefix(token, FileOperatorPrefix, out filename))
-            {
-                if (negated)
-                {
-                    filenameExclude = filename;
-                }
-                else
-                {
-                    filenameContains = filename;
-                }
-
-                continue;
-            }
-
-            if (negated)
+                sizes.Add(new(smaller, false, negated));
+            else if (TryScope(token, negated, out var scope))
+                scopes.Add(scope);
+            else if (negated)
             {
                 textExcludes.Add(token);
-                continue;
             }
-
-            textParts.Add(token);
+            else textParts.Add(token);
         }
 
         return new Parsed(
@@ -881,33 +585,118 @@ public static class MessageSearch
             unreadOnly,
             readOnly,
             attachmentOnly,
-            fromContains,
-            toContains,
-            ccContains,
-            bccContains,
-            subjectContains,
+            Last(SearchField.From),
+            Last(SearchField.To),
+            Last(SearchField.Cc),
+            Last(SearchField.Bcc),
+            Last(SearchField.Subject),
             string.Join(' ', textParts),
-            afterUtc,
-            beforeUtc,
-            inRole,
-            filenameContains,
-            fromExclude,
-            toExclude,
-            ccExclude,
-            bccExclude,
-            subjectExclude,
-            filenameExclude,
+            dates.Where(d => !d.Negated).Max(d => d.Start),
+            dates.Where(d => !d.Negated).Min(d => d.End),
+            scopes.LastOrDefault(s => !s.Negated && s.Role is not null)?.Role,
+            Last(SearchField.Filename),
+            Last(SearchField.From, exclude: true),
+            Last(SearchField.To, exclude: true),
+            Last(SearchField.Cc, exclude: true),
+            Last(SearchField.Bcc, exclude: true),
+            Last(SearchField.Subject, exclude: true),
+            Last(SearchField.Filename, exclude: true),
             withoutAttachment,
             textExcludes,
             notFlagged,
-            inAnywhere,
+            scopes.Any(s => !s.Negated && s.Anywhere),
             failedOnly,
-            messageIdContains,
-            largerThan,
-            smallerThan,
-            fromMe,
-            toMe,
-            inMailboxContains);
+            Last(SearchField.MessageId),
+            sizes.Where(s => !s.Negated && s.Larger).Max(s => (long?)s.Bytes),
+            sizes.Where(s => !s.Negated && !s.Larger).Min(s => (long?)s.Bytes),
+            fields.Any(f => f.IsSelf && !f.Negated && f.Field == SearchField.From),
+            fields.Any(f => f.IsSelf && !f.Negated && f.Field != SearchField.From),
+            scopes.LastOrDefault(s => !s.Negated && s.Name is not null)?.Name)
+        {
+            Fields = fields,
+            Dates = dates,
+            Sizes = sizes,
+            Scopes = scopes,
+        };
+    }
+
+    private static bool TryScope(string token, bool negated, out ScopeTerm scope)
+    {
+        if (TryPrefix(token, InOperatorPrefix, out var name) || TryPrefix(token, LabelOperatorPrefix, out name))
+        {
+            if (IsAnywhereMailbox(name)) scope = new(null, null, negated);
+            else if (TryParseMailboxRole(name, out var role)) scope = new(role, null, negated);
+            else scope = new(null, name, negated);
+            return true;
+        }
+        if (TryPrefix(token, "is:", out var value) && TryParseMailboxRole(value, out var parsed))
+        {
+            scope = new(parsed, null, negated);
+            return true;
+        }
+        scope = null!;
+        return false;
+    }
+
+    // Bind location predicates to the explicitly chosen Mailbox at save time.
+    // A subsequent rename cannot redirect a clause to a different Mailbox with
+    // the old name. Every surviving OR branch executes in that same local ID.
+    internal static string WithinMailbox(SavedSearch search)
+    {
+        var eligible = new List<string>();
+        foreach (var clause in OrClauses(search.Query))
+        {
+            var tokens = new List<string>();
+            var include = true;
+            foreach (var raw in Tokenize(clause))
+            {
+                var negative = raw.StartsWith('-') && raw.Length > 1;
+                if (!TryScope(negative ? raw[1..] : raw, negative, out var scope))
+                {
+                    tokens.Add(raw);
+                    continue;
+                }
+
+                var matches = scope.Anywhere || (scope.Role is { } role
+                    ? search.OriginalRole == role
+                    : MailboxMatchesIn(search.OriginalName, search.OriginalPath, scope.Name));
+                if (matches == scope.Negated) include = false;
+            }
+
+            if (!include) continue;
+            if (tokens.Count == 0) return string.Empty;
+            eligible.Add(JoinTokens(tokens));
+        }
+
+        if (eligible.Count == 0)
+            throw new ArgumentException("The location filters exclude the chosen mailbox. Check the search scope.");
+        return string.Join(" OR ", eligible);
+    }
+
+    private static bool TryField(string token, bool negated, out FieldTerm field)
+    {
+        var colon = token.IndexOf(':');
+        if (colon > 0 && colon < token.Length - 1)
+        {
+            SearchField? kind = token[..(colon + 1)].ToLowerInvariant() switch
+            {
+                FromOperatorPrefix => SearchField.From,
+                ToOperatorPrefix => SearchField.To,
+                CcOperatorPrefix => SearchField.Cc,
+                BccOperatorPrefix => SearchField.Bcc,
+                SubjectOperatorPrefix => SearchField.Subject,
+                FilenameOperatorPrefix or FileOperatorPrefix => SearchField.Filename,
+                Rfc822MessageIdOperatorPrefix or MessageIdOperatorPrefix => SearchField.MessageId,
+                _ => null,
+            };
+            if (kind.HasValue)
+            {
+                field = new(kind.Value, token[(colon + 1)..], negated);
+                return true;
+            }
+        }
+        field = null!;
+        return false;
     }
 
     private static string JoinTokens(IEnumerable<string> tokens) =>
@@ -1122,14 +911,15 @@ public static class MessageSearch
             return false;
         }
 
-        age = unit switch
+        var days = amount * (unit switch
         {
-            'd' => TimeSpan.FromDays(amount),
-            'w' => TimeSpan.FromDays(amount * 7.0),
-            'm' => TimeSpan.FromDays(amount * 30.0),
-            'y' => TimeSpan.FromDays(amount * 365.0),
-            _ => default,
-        };
+            'w' => 7L,
+            'm' => 30L,
+            'y' => 365L,
+            _ => 1L,
+        });
+        if (days > TimeSpan.MaxValue.Days) return false;
+        age = TimeSpan.FromDays((int)days);
         return true;
     }
 
@@ -1188,7 +978,7 @@ public static class MessageSearch
     {
         start = default;
         end = default;
-        if (TryParseDate(value, out start))
+        if (TryParseDate(value, out start) && start <= DateTimeOffset.MaxValue.AddDays(-1))
         {
             var trimmed = value.Trim();
             end = DateRangeEnd(trimmed, start);
@@ -1275,14 +1065,11 @@ public static class MessageSearch
             return false;
         }
 
-        foreach (var address in selfAddresses)
+        foreach (var person in MailAddresses.Parse(haystack))
         {
-            if (!string.IsNullOrWhiteSpace(address) && ContainsIgnoreCase(haystack, address))
-            {
-                return true;
-            }
+            if (MailAddresses.TryGetMailbox(person, out var address, out _)
+                && selfAddresses.Contains(address, StringComparer.OrdinalIgnoreCase)) return true;
         }
-
         return false;
     }
 
@@ -1312,9 +1099,21 @@ public static class MessageSearch
         return trimmed.Trim();
     }
 
-    private static bool ContainsIgnoreCase(string? value, string query) =>
-        !string.IsNullOrEmpty(value)
-        && value.Contains(query, StringComparison.OrdinalIgnoreCase);
+    internal static bool ContainsIgnoreCase(string? value, string query)
+    {
+        if (string.IsNullOrEmpty(value)) return false;
+        // Compare canonical forms without changing stored headers, names or bodies.
+        try
+        {
+            if (!value.IsNormalized()) value = value.Normalize();
+            if (!query.IsNormalized()) query = query.Normalize();
+        }
+        catch (ArgumentException)
+        {
+            // An input edit can briefly contain an incomplete UTF-16 sequence.
+        }
+        return value.Contains(query, StringComparison.OrdinalIgnoreCase);
+    }
 
     private static bool ContainsAnyIgnoreCase(IEnumerable<string>? values, string query)
     {

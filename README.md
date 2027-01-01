@@ -49,6 +49,15 @@ Download prebuilt packages from [GitHub Releases](https://github.com/Skymly/Mail
 
 Domain vocabulary (Account, Person, Message, Mailbox, Unified Inbox, Outbox, Credential) is defined in [`CONTEXT.md`](CONTEXT.md).
 
+## Reading, selecting and recovering mail
+
+- Open a cached Message while offline. Read, unread and star changes survive a restart. Sync after reconnecting. If the server rejects a flag, check mailbox permissions or sign in again before retrying. A first sync shows recent mail in batches. Reopen Mailtide and sync to resume after an interruption.
+- In one Mailbox choose **Select** and tap rows, or use Ctrl-click, Shift-click and Ctrl+A. Check the Thread and Message counts. Without a filter the action covers the selected conversations in this Mailbox. With a search such as `is:unread` it covers only matching Messages. Selecting leaves the reading pane alone. **Done** or Esc returns to single selection.
+- **Archive** requires an online Account with a valid Archive destination. Retry only the failures offered by the app. If a move is unconfirmed, sync and check both Mailboxes first.
+- If a draft changes in another window, keep a copy of any unsaved text, reopen the draft and check the recipients, body and attachments before sending. If a connection drops during sign-in, retry when online. Sign in again if the Account requests it.
+- In Outbox, restore a missing or damaged attachment before retrying, or choose **Edit in Drafts** and replace it. For an unconfirmed submission, check with your provider or recipient. Choose **I verified receipt…** only after confirmation. **Send again…** may deliver a duplicate. Accepted submissions only need local cleanup.
+- Keep the data directory intact if opening an old store fails. Check free space and permissions, close other windows, then reopen. To use a different email address or IMAP server with an existing mail cache, add a new Account. See the [design notes on mail recovery](docs/adr/0006-durable-mail-operations.md).
+
 ## Repository layout
 
 ```
@@ -77,6 +86,7 @@ See [ADR-0001](docs/adr/0001-core-thin-hosts.md) (Core + thin hosts), [ADR-0002]
 
   Default `Restore` / `Compile` / `Test` and Desktop publish do not restore the Android host. If `CompileAndroid` then fails with `NETSDK1147` (`wasm-tools`), run `dotnet workload restore` so workloads match the SDK selected by `rollForward`.
 
+- **Linux display** requires X11 or XWayland, GTK 3 and WebKitGTK 4.1 for HTML mail.
 - **Linux Desktop credentials:** a working Freedesktop Secret Service (libsecret) for Credential storage
 - **Optional — OAuth Account types:** public OAuth client IDs (see [OAuth setup](#oauth-setup) below). QQ Mail and manual IMAP/SMTP do not need these.
 

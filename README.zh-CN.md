@@ -49,6 +49,15 @@ v1 的 Android 版使用共享的桌面 / 平板宽度界面，手机 / 窄屏�
 
 领域词汇（Account、Person、Message、Mailbox、Unified Inbox、Outbox、Credential）定义于 [`CONTEXT.md`](CONTEXT.md)。
 
+## 阅读、多选与异常恢复
+
+- 离线打开已缓存的邮件后，已读、未读和星标修改会保留到下次启动。联网后可手动同步。服务器拒绝标记时，先检查权限或重新授权，再重试。首次同步分批显示新邮件，中断后重新打开应用并同步即可续收。
+- 在单个 Mailbox 点 **Select** 后逐条点选，或用 Ctrl 加点击、Shift 加点击、Ctrl+A 多选。先核对会话数和邮件数。未筛选时，操作覆盖所选会话在本文件夹中的邮件。使用 `is:unread` 等筛选时，只处理命中的邮件。多选不改变阅读对象，点 **Done** 或按 Esc 返回单选。
+- **Archive** 要求账户在线且有可用的归档目标。只重试应用列出的失败项。移动结果不明时，先同步并核对源文件夹和归档文件夹。
+- 如果另一窗口改过同一份草稿，先保留尚未保存的文字，再重新打开草稿，核对收件人、正文和附件后发送。登录时断网可在恢复联网后重试，账户提示需要登录时再重新授权。
+- 在 Outbox 中，附件缺失或损坏时先恢复文件再重试，也可以用 **Edit in Drafts** 替换附件。若发送结果不明，先向服务商或收件人核实。确认收到后选 **I verified receipt…**。**Send again…** 可能导致重复投递。已确认接收的邮件只会补做本地清理。
+- 旧库打开失败时保留完整数据目录，检查空间与权限，关闭其他窗口后重启。已有本地邮件时，更换邮箱地址或 IMAP 服务器请新增账户。详见[邮件操作与恢复设计](docs/adr/0006-durable-mail-operations.md)。
+
 ## 仓库结构
 
 ```
@@ -77,6 +86,7 @@ v1 的 Android 版使用共享的桌面 / 平板宽度界面，手机 / 窄屏�
 
   默认的 `Restore` / `Compile` / `Test` 与 Desktop 发布不会还原 Android 宿主。若 `CompileAndroid` 出现 `NETSDK1147`（`wasm-tools`）错误，请运行 `dotnet workload restore` 使 workload 与 `rollForward` 选中的 SDK 保持一致。
 
+- **Linux 图形环境**需要 X11 或 XWayland、GTK 3，HTML 邮件使用 WebKitGTK 4.1。
 - **Linux 桌面凭据存储：** 可用的 Freedesktop Secret Service（libsecret）
 - **可选 — OAuth 账户类型：** 公开 OAuth 客户端 ID（参见下方 [OAuth 配置](#oauth-配置)）。QQ 邮箱与手动 IMAP/SMTP 无需配置。
 

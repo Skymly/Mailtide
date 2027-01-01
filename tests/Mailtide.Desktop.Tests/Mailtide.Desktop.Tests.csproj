@@ -7,6 +7,9 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <PackageReference Include="Avalonia.Headless" Version="12.1.1" />
+    <Compile Include="../Mailtide.Core.Tests/Protocol/Loopback*Server*.cs" Link="Protocol/%(Filename)%(Extension)" />
+    <None Include="../Mailtide.Core.Tests/ReleaseV2.sql" Link="ReleaseV2.sql" CopyToOutputDirectory="PreserveNewest" />
     <ProjectReference Include="..\..\src\Mailtide.Desktop\Mailtide.Desktop.csproj" />
     <ProjectReference Include="..\..\src\Mailtide.UI\Mailtide.UI.csproj" />
     <ProjectReference Include="..\..\src\Mailtide.Core\Mailtide.Core.csproj" />

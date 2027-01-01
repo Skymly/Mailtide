@@ -14,7 +14,9 @@
     <PackageReference Include="MailKitLite" Version="4.17.0" />
     <PackageReference Include="Microsoft.EntityFrameworkCore.Sqlite" Version="10.0.10" />
     <PackageReference Include="MimeKitLite" Version="4.17.0" />
-    <PackageReference Include="SQLitePCLRaw.lib.e_sqlite3" Version="2.1.12" />
+    <!-- Let NuGet select the Android AAR or desktop native library per host.
+         Referencing lib.e_sqlite3 directly also imports Linux binaries on Android. -->
+    <PackageReference Include="SQLitePCLRaw.bundle_e_sqlite3" Version="2.1.13" />
   </ItemGroup>
 
 </Project>

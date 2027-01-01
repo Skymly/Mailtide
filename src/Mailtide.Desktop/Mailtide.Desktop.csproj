@@ -32,6 +32,21 @@
     <InternalsVisibleTo Include="Mailtide.Desktop.Tests" />
   </ItemGroup>
 
+  <!-- The EF model and provider create comparers and query services via reflection.
+       Trimming their constructors can prevent even a fresh SQLite store from opening. -->
+  <ItemGroup Condition="'$(PublishTrimmed)' == 'true'">
+    <TrimmerRootAssembly Include="Microsoft.EntityFrameworkCore" />
+    <TrimmerRootAssembly Include="Microsoft.EntityFrameworkCore.Relational" />
+    <TrimmerRootAssembly Include="Microsoft.EntityFrameworkCore.Sqlite" />
+  </ItemGroup>
+
+  <PropertyGroup Condition="'$(MailtideDesktopSmoke)' == 'true'">
+    <DefineConstants>$(DefineConstants);MAILTIDE_DESKTOP_SMOKE</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(MailtideDesktopSmoke)' == 'true'">
+    <Compile Include="../../tests/DesktopSmoke/DesktopLaunchProbe.cs" Link="DesktopLaunchProbe.cs" />
+  </ItemGroup>
+
   <ItemGroup>
     <PackageReference Include="Avalonia.Controls.WebView" Version="12.1.0" />
     <PackageReference Include="Avalonia.Desktop" Version="12.1.1" />

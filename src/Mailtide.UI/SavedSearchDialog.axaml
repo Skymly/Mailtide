@@ -1,0 +1,38 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             x:Class="Mailtide.UI.SavedSearchDialog"
+             MaxWidth="540" MaxHeight="600">
+  <ScrollViewer HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">
+    <StackPanel Spacing="6" Margin="4">
+      <TextBlock Text="Saved searches" FontSize="20" FontWeight="SemiBold" />
+      <TextBlock Text="Choose a saved search or create one. Each search stays in one mailbox on this device."
+                 TextWrapping="Wrap" Margin="0,0,0,6" />
+      <StackPanel Name="Form" Spacing="6">
+        <ComboBox Name="SavedPicker" AutomationProperties.Name="Saved searches" HorizontalAlignment="Stretch"
+                  HorizontalContentAlignment="Stretch" />
+        <TextBlock Text="Account and mailbox" FontWeight="SemiBold" Margin="0,6,0,0" />
+        <ComboBox Name="SavedMailbox" AutomationProperties.Name="Account and mailbox" HorizontalAlignment="Stretch"
+                  PlaceholderText="Choose a mailbox" />
+        <TextBlock Name="MailboxLabel" TextWrapping="Wrap" IsVisible="False" />
+        <TextBlock Text="Name" FontWeight="SemiBold" Margin="0,4,0,0" />
+        <TextBox Name="SavedName" AutomationProperties.Name="Saved search name" PlaceholderText="Enter a name" />
+        <TextBlock Text="Search conditions" FontWeight="SemiBold" Margin="0,4,0,0" />
+        <TextBox Name="SavedQuery" AutomationProperties.Name="Search conditions" TextWrapping="Wrap"
+                 MaxHeight="100" PlaceholderText="Enter a search, for example from:alex has:attachment" />
+        <WrapPanel Margin="0,8,0,0">
+          <Button Name="SaveSearch" Content="Save" Classes="accent" Click="OnWrite" Margin="0,0,8,4" />
+          <Button Name="RunSearch" Content="Run" Classes="accent" Click="OnRun" Margin="0,0,8,4" />
+          <Button Name="RenameSearch" Content="Rename" Click="OnWrite" Margin="0,0,8,4" />
+          <Button Name="UpdateSearch" Content="Update conditions" Click="OnWrite" Margin="0,0,8,4" />
+          <Button Name="DeleteSearch" Content="Delete…" Click="OnAskDelete" Margin="0,0,8,4" />
+        </WrapPanel>
+      </StackPanel>
+      <TextBlock Name="SavedWarning" TextWrapping="Wrap" IsVisible="False" />
+      <TextBlock Name="SavedStatus" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite" />
+      <WrapPanel HorizontalAlignment="Right">
+        <Button Name="ConfirmSearchDelete" Content="Delete search" Click="OnWrite" IsVisible="False" Margin="0,0,8,0" />
+        <Button Name="CloseSearch" Content="Close" Click="OnClose" />
+      </WrapPanel>
+    </StackPanel>
+  </ScrollViewer>
+</UserControl>

@@ -17,6 +17,15 @@ public sealed record MailboxInfo(
     string Path,
     MailboxRole? Role)
 {
+    internal MailboxInfo(Guid id, Guid accountId, string name, string path, MailboxRole? role,
+        uint uidValidity, int unreadCount) : this(id, accountId, name, path, role)
+    {
+        UidValidity = uidValidity;
+        UnreadCount = unreadCount;
+    }
+
+    public uint UidValidity { get; init; }
+
     public int UnreadCount { get; init; }
 
     public bool HasUnread => UnreadCount > 0;

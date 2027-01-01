@@ -86,14 +86,14 @@ public sealed class AndroidOidcOAuthClient : IOAuthClient
         }
     }
 
-    public async Task<OAuthAccessTokenResult> RefreshAsync(
+    public Task<OAuthAccessTokenResult> RefreshAsync(
         OAuthRefreshRequest request,
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(request);
         ArgumentNullException.ThrowIfNull(request.Metadata);
 
-        try
+        return OAuthRefresh.ExchangeAsync(async token =>
         {
             var clientId = string.IsNullOrWhiteSpace(request.Metadata.ClientId)
                 ? _options.RequireClientId(request.Metadata.Provider)
@@ -101,37 +101,10 @@ public sealed class AndroidOidcOAuthClient : IOAuthClient
 
             var oidc = CreateOidcClient(request.Metadata.Provider, clientId);
             var refreshed = await oidc
-                .RefreshTokenAsync(request.RefreshSecret, cancellationToken: cancellationToken)
+                .RefreshTokenAsync(request.RefreshSecret, cancellationToken: token)
                 .ConfigureAwait(false);
-
-            if (refreshed.IsError)
-            {
-                throw new OAuthAuthenticationException(
-                    refreshed.ErrorDescription ?? refreshed.Error ?? "OAuth refresh failed.");
-            }
-
-            if (string.IsNullOrWhiteSpace(refreshed.AccessToken))
-            {
-                throw new OAuthAuthenticationException("OAuth refresh did not return an access token.");
-            }
-
-            var rotatedRefresh = string.IsNullOrWhiteSpace(refreshed.RefreshToken)
-                ? null
-                : refreshed.RefreshToken;
-            return new OAuthAccessTokenResult(refreshed.AccessToken, rotatedRefresh);
-        }
-        catch (OAuthAuthenticationException)
-        {
-            throw;
-        }
-        catch (OperationCanceledException)
-        {
-            throw;
-        }
-        catch (Exception ex)
-        {
-            throw new OAuthAuthenticationException("OAuth refresh failed.", ex);
-        }
+            return (refreshed.IsError ? null : refreshed.AccessToken, refreshed.RefreshToken, refreshed.Error);
+        }, cancellationToken);
     }
 
     private OidcClient CreateOidcClient(OAuthProvider provider, string clientId)

@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.ApplicationLifetimes;
@@ -11,6 +12,8 @@ public partial class App : Application
 {
     private MailtideApp? _core;
     private MailShellView? _shell;
+    private sealed record ExitState(string Window, string? Panes, Func<CancellationToken, Task>? SaveDraft);
+    private ExitState? _exitState;
 
     public override void Initialize()
     {
@@ -22,7 +25,40 @@ public partial class App : Application
         var openCore = HostBootstrap.OpenCoreAsync
             ?? throw new InvalidOperationException("HostBootstrap.OpenCoreAsync was not set by the Host.");
 
-        _core = openCore(CancellationToken.None).GetAwaiter().GetResult();
+        try
+        {
+            _core = openCore(CancellationToken.None).GetAwaiter().GetResult();
+        }
+        catch (Exception ex) when (ex is Microsoft.Data.Sqlite.SqliteException or IOException
+            or InvalidDataException or UnauthorizedAccessException)
+        {
+            // Never reset or re-create a store after a failed upgrade.
+            static TextBlock Recovery() => new()
+            {
+                Margin = new Thickness(32),
+                TextWrapping = Avalonia.Media.TextWrapping.Wrap,
+                Text = "Mailtide could not open local storage. Close other instances, check disk space, "
+                    + "permissions and app version, then restart. Keep your data directory intact. "
+                    + "If the problem persists, back it up before requesting support.",
+            };
+            switch (ApplicationLifetime)
+            {
+                case IClassicDesktopStyleApplicationLifetime host:
+                    host.MainWindow = new Window { Title = "Mailtide", Width = 520, Height = 240, Content = Recovery() };
+                    break;
+                case IActivityApplicationLifetime activity:
+                    activity.MainViewFactory = Recovery;
+                    break;
+                case ISingleViewApplicationLifetime view:
+                    view.MainView = Recovery();
+                    break;
+                default:
+                    throw;
+            }
+
+            base.OnFrameworkInitializationCompleted();
+            return;
+        }
         var browse = new BrowseShell(_core);
         var compose = new ComposeOutboxShell(_core);
         _shell = new MailShellView(browse, compose);
@@ -104,29 +140,21 @@ public partial class App : Application
 
     private void OnMainWindowClosing(object? sender, WindowClosingEventArgs e)
     {
-        if (_core is null || sender is not Window window)
+        if (e.Cancel || _core is null || sender is not Window window)
         {
             return;
         }
 
-        try
+        if (_shell?.ProtectConflictingDraft(window) == true)
         {
-            _core.SetPreferenceAsync(
-                    WindowLayout.PreferenceKey,
-                    WindowLayout.Encode(
-                        window.Position.X,
-                        window.Position.Y,
-                        window.Width,
-                        window.Height,
-                        window.WindowState == WindowState.Maximized))
-                .GetAwaiter()
-                .GetResult();
-            _shell?.PersistChromeAsync().GetAwaiter().GetResult();
+            e.Cancel = true;
+            return;
         }
-        catch
-        {
-            // Layout persist is best-effort.
-        }
+
+        // Never wait for a database or credential operation on the window thread.
+        _exitState = new ExitState(WindowLayout.Encode(window.Position.X, window.Position.Y, window.Width,
+            window.Height, window.WindowState == WindowState.Maximized), _shell?.CapturePaneLayout(),
+            _shell?.CaptureUnsavedDraft());
     }
 
     private void OnExit(object? sender, ControlledApplicationLifetimeExitEventArgs e) => DisposeCore();
@@ -140,6 +168,8 @@ public partial class App : Application
 
         _core.AccountWorkCompleted -= OnAccountWorkCompleted;
         _core.AccountWorkCompleted += OnAccountWorkCompleted;
+        _core.SyncProgress -= OnSyncProgress;
+        _core.SyncProgress += OnSyncProgress;
         _core.InboxMessageArrived -= OnInboxMessageArrived;
         _core.InboxMessageArrived += OnInboxMessageArrived;
         HostBootstrap.SetAppForeground = OnHostForegroundChanged;
@@ -219,6 +249,24 @@ public partial class App : Application
             arrival.FromAddress,
             arrival.AccountDisplayName);
 
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, long> _lastProgress = new();
+
+    private void OnSyncProgress(object? sender, MailboxProgress progress)
+    {
+        // Render the first committed page immediately, then at most once every
+        // two seconds per Account. Normal completion refreshes the final state.
+        if (progress.Complete)
+        {
+            _lastProgress.TryRemove(progress.AccountId, out _);
+            return;
+        }
+        var now = Environment.TickCount64;
+        if (_lastProgress.TryGetValue(progress.AccountId, out var last) && now - last < 2000)
+            return;
+        _lastProgress[progress.AccountId] = now;
+        OnAccountWorkCompleted(sender, progress.AccountId);
+    }
+
     private void OnAccountWorkCompleted(object? sender, Guid accountId)
     {
         _ = accountId;
@@ -243,14 +291,54 @@ public partial class App : Application
 
         _core.AccountWorkCompleted -= OnAccountWorkCompleted;
         _core.InboxMessageArrived -= OnInboxMessageArrived;
+        _core.SyncProgress -= OnSyncProgress;
         HostBootstrap.SetAppForeground = null;
         HostBootstrap.InboxArrivalActivated = null;
-        var disposing = _core.DisposeAsync().AsTask();
+        var core = _core;
+        _core = null;
+        var disposing = FinishShutdownAsync(core, _exitState);
         if (!disposing.Wait(TimeSpan.FromSeconds(3)))
+            Trace.TraceWarning("Mailtide shutdown exceeded the desktop exit budget.");
+    }
+
+    private static async Task FinishShutdownAsync(MailtideApp core, ExitState? state)
+    {
+        if (state is { } captured)
         {
-            // IMAP session dispose is bounded; do not freeze window close on IDLE/sync.
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(captured.SaveDraft is null ? 1 : 2));
+            var token = deadline.Token;
+            // SQLite may complete synchronously or block in a native call. Bound
+            // the wait separately and observe any late failure on the worker.
+            var save = Task.Run(async () =>
+            {
+                try
+                {
+                    if (captured.SaveDraft is { } saveDraft)
+                        await saveDraft(token).ConfigureAwait(false);
+                    await core.SetPreferenceAsync(WindowLayout.PreferenceKey, captured.Window, token).ConfigureAwait(false);
+                    if (captured.Panes is { } panes)
+                        await core.SetPreferenceAsync(PaneLayout.PreferenceKey, panes, token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+                catch (Exception ex)
+                {
+                    Trace.TraceWarning($"Mailtide could not finish saving local changes during exit ({ex.GetType().Name}).");
+                }
+            });
+            try { await save.WaitAsync(token).ConfigureAwait(false); }
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
+                Trace.TraceWarning("Mailtide reached the time limit for saving local changes during exit.");
+            }
         }
 
-        _core = null;
+        try
+        {
+            await core.DisposeAsync().ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            Trace.TraceError($"Mailtide could not finish closing local storage ({ex.GetType().Name}).");
+        }
     }
 }

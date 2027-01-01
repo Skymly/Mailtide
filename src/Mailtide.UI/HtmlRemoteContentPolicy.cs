@@ -1,4 +1,3 @@
-using System.Text.RegularExpressions;
 using Mailtide.Core;
 
 namespace Mailtide.UI;
@@ -261,19 +260,7 @@ public static class HtmlRemoteContentPolicy
         return false;
     }
 
-    public static string StripDisallowedSubresources(string html)
-    {
-        ArgumentNullException.ThrowIfNull(html);
-        return SubresourceUrl.Replace(html, static match =>
-        {
-            var value = match.Groups[1].Value;
-            return IsAllowed(value) ? value : "about:blank";
-        });
-    }
-
-    private static readonly Regex SubresourceUrl = new(
-        """(?<=\b(?:src|href|srcset|poster)\s*=\s*["'])([^"']+)(?=["'])""",
-        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
+    public static string StripDisallowedSubresources(string html) => OfflineHtml.Fragment(html);
 
     public static string WrapForOfflineRender(string html, bool showQuoted = false)
     {
@@ -308,17 +295,8 @@ public static class HtmlRemoteContentPolicy
             + "<label for=\"" + QuotedToggleId + "\"></label>";
     }
 
-    public static bool HasRemoteImages(string? html)
-    {
-        if (string.IsNullOrWhiteSpace(html))
-        {
-            return false;
-        }
-
-        return html.Contains("src=\"http", StringComparison.OrdinalIgnoreCase)
-            || html.Contains("src='http", StringComparison.OrdinalIgnoreCase)
-            || html.Contains("src=http", StringComparison.OrdinalIgnoreCase)
-            || html.Contains("src=\"//", StringComparison.OrdinalIgnoreCase)
-            || html.Contains("src='//", StringComparison.OrdinalIgnoreCase);
-    }
+    public static bool HasRemoteImages(string? html) =>
+        HtmlImages.Sources(html).Any(source => source.StartsWith("//", StringComparison.Ordinal)
+            || source.StartsWith("http://", StringComparison.OrdinalIgnoreCase)
+            || source.StartsWith("https://", StringComparison.OrdinalIgnoreCase));
 }

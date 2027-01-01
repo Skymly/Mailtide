@@ -13,6 +13,10 @@ class Program
     [STAThread]
     public static void Main(string[] args)
     {
+#if MAILTIDE_DESKTOP_SMOKE
+        // The dedicated probe build never opens the real profile or checks for updates.
+        DesktopLaunchProbe.Install();
+#else
         // Release packs may bake public OAuth client IDs into assembly metadata.
         // Copy them into process env (without overriding Person-exported values)
         // before DesktopOAuthOptions.FromEnvironment runs.
@@ -32,7 +36,9 @@ class Program
         var updateLauncher = new DesktopUpdateLauncher();
         HostBootstrap.CheckForDesktopUpdateAsync = updateCoordinator.CheckAsync;
         HostBootstrap.OpenDesktopUpdateAsync = updateLauncher.OpenAsync;
+#endif
 
+        using var webViewContext = OperatingSystem.IsLinux() ? new LinuxWebViewContext() : null;
         BuildAvaloniaApp().StartWithClassicDesktopLifetime(args);
     }
 
@@ -40,6 +46,9 @@ class Program
     public static AppBuilder BuildAvaloniaApp()
         => AppBuilder.Configure<App>()
             .UsePlatformDetect()
+            // WebKitGTK finalizes its default context from the main thread at
+            // process exit. Use that same GLib loop for creation and teardown.
+            .With(new X11PlatformOptions { UseGLibMainLoop = true })
 #if DEBUG
             .WithDeveloperTools()
 #endif

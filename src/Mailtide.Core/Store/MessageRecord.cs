@@ -26,6 +26,10 @@ internal sealed class MessageRecord
 
     public string? BodyHtml { get; set; }
 
+    // An empty string in older stores could be a placeholder. Only a
+    // completed download can confirm that a Message has no body.
+    public bool BodyFetched { get; set; }
+
     public string ToAddresses { get; set; } = "[]";
 
     public string CcAddresses { get; set; } = "[]";

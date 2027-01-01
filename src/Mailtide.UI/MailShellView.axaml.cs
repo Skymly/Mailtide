@@ -27,8 +27,8 @@ public partial class MailShellView : UserControl
     private string _navTypeahead = string.Empty;
     private bool _suppressSelectionHandlers;
     private bool _composeDirty;
+    private long _composeRevision;
     private bool _showCcBccPreferred;
-    private ShellNavItem? _navMenuItem;
     private UpdateCheckResult? _pendingUpdate;
     private bool _updateDismissed;
     private TextBox? _addressSuggestBox;
@@ -49,7 +49,9 @@ public partial class MailShellView : UserControl
     private PointerPressedEventArgs? _pendingAttachmentDrag;
     private Point _attachmentDragStart;
     private AttachmentInfo? _attachmentDragItem;
-    private Guid? _readingScrollForThreadId;
+    private int _readingLayoutVersion;
+    private (int Navigation, Guid Message, double Y)? _beforeSearch;
+    private bool _showingSearch;
     private Guid? _readingScrollForMessageId;
     private bool _openingCardMenu;
 
@@ -90,9 +92,20 @@ public partial class MailShellView : UserControl
         var browse = RequireBrowse();
         await browse.RefreshAfterAccountWorkAsync().ConfigureAwait(true);
         var compose = RequireCompose();
+        if (_savedDialog is { } panel && panel.ContainsRemovedAccounts(browse.Accounts))
+        {
+            var closed = _savedDialogClose;
+            panel.Cancel();
+            if (closed is not null) await closed.ConfigureAwait(true);
+        }
+        if (!ComposeSurface.IsVisible && compose.SelectedAccountId is { } previous
+            && browse.Accounts.All(a => a.Id != previous))
+            compose.ClearSelection();
         if (compose.SelectedAccountId is { } composeAccountId)
         {
             await compose.SelectAccountAsync(composeAccountId).ConfigureAwait(true);
+            if (ComposeSurface.IsVisible && !browse.Accounts.Any(a => a.Id == composeAccountId))
+                await DetectDraftConflictAsync(refresh: true).ConfigureAwait(true);
         }
 
         BindLists();
@@ -104,16 +117,17 @@ public partial class MailShellView : UserControl
         Guid messageId)
     {
         var browse = RequireBrowse();
-        await browse.OpenArrivedMessageAsync(accountId, mailboxId, messageId).ConfigureAwait(true);
-        var compose = RequireCompose();
-        await compose.SelectAccountAsync(accountId).ConfigureAwait(true);
-        if (browse.SelectedMessageId is not null)
+        try
         {
-            await browse.RefreshConversationAsync().ConfigureAwait(true);
+            using var change = await LeaveComposerAsync().ConfigureAwait(true);
+            await browse.OpenArrivedMessageAsync(accountId, mailboxId, messageId).ConfigureAwait(true);
+            if (browse.SelectedMessageId is not null)
+                await browse.RefreshConversationAsync().ConfigureAwait(true);
+            await RequireCompose().SelectAccountAsync(accountId).ConfigureAwait(true);
+            ShowReadSurface();
+            BindLists();
         }
-
-        BindLists();
-        ShowReadSurface();
+        catch (Exception ex) { SetStatus(ex.Message); }
     }
 
     public async Task InitializeBrowseAsync()
@@ -141,19 +155,25 @@ public partial class MailShellView : UserControl
         await ApplyPaneLayoutAsync().ConfigureAwait(true);
     }
 
-    public async Task PersistChromeAsync()
-    {
-        if (DailyShell is null || _browse is null)
-        {
-            return;
-        }
+    internal string? CapturePaneLayout() => DailyShell is null ? null :
+        PaneLayout.Encode(DailyShell.ColumnDefinitions[0].Width.Value, DailyShell.ColumnDefinitions[2].Width.Value);
 
-        var nav = DailyShell.ColumnDefinitions[0].Width.Value;
-        var list = DailyShell.ColumnDefinitions[2].Width.Value;
-        await _browse
-            .SetPreferenceAsync(PaneLayout.PreferenceKey, PaneLayout.Encode(nav, list))
-            .ConfigureAwait(true);
+    internal Func<CancellationToken, Task>? CaptureUnsavedDraft()
+    {
+        _autosaveTimer.Stop();
+        _compose?.CancelAttachmentSelection();
+        if (ComposeSurface?.IsVisible != true || _compose?.SelectedAccountId is null
+            || (_queueingDraft && !_composeDirty) || (_compose.CanSkipBlankDraft && IsComposeBlank()))
+            return null;
+
+        if (_editorChange?.Saved == true) return null;
+        return _compose.CaptureExitSave(ReadEditor().Content());
     }
+
+    public Task PersistChromeAsync() =>
+        _browse is not null && CapturePaneLayout() is { } panes
+            ? _browse.SetPreferenceAsync(PaneLayout.PreferenceKey, panes)
+            : Task.CompletedTask;
 
     private async Task ApplyPaneLayoutAsync()
     {
@@ -216,15 +236,14 @@ public partial class MailShellView : UserControl
             return;
         }
 
-        ComposeToBox.TextChanged += OnComposeTextChanged;
-        ComposeCcBox.TextChanged += OnComposeTextChanged;
-        ComposeBccBox.TextChanged += OnComposeTextChanged;
-        ComposeSubjectBox.TextChanged += OnComposeTextChanged;
-        ComposeBodyBox.TextChanged += OnComposeTextChanged;
-        ComposeHtmlBox.TextChanged += OnComposeTextChanged;
+        foreach (var box in new[] { ComposeToBox, ComposeCcBox, ComposeBccBox, ComposeSubjectBox, ComposeBodyBox, ComposeHtmlBox })
+        {
+            box.TextChanging += OnComposeTextChanging;
+            box.TextChanged += OnComposeTextChanged;
+        }
         if (MessageSearchBox is not null)
         {
-            MessageSearchBox.TextChanged += OnSearchTextChanged;
+            MessageSearchBox.TextChanging += OnSearchTextChanging;
         }
 
         if (ComposeSurface is not null)
@@ -235,12 +254,20 @@ public partial class MailShellView : UserControl
 
         if (ThreadsList is not null)
         {
+            ThreadsList.AddHandler(PointerPressedEvent, OnBatchPointerPressed, RoutingStrategies.Tunnel);
             ThreadsList.AddHandler(PointerPressedEvent, OnThreadListPointerPressed);
             ThreadsList.AddHandler(PointerMovedEvent, OnThreadListPointerMoved);
             ThreadsList.AddHandler(PointerReleasedEvent, OnThreadListPointerReleased);
             ThreadsList.AddHandler(PointerCaptureLostEvent, OnThreadListPointerCaptureLost);
         }
 
+        // ListBox handles Enter before a normal bubbling handler sees it.
+        ThreadAttachmentsList?.AddHandler(KeyDownEvent, OnThreadAttachmentKeyDown, RoutingStrategies.Tunnel);
+        DetachedFromVisualTree += (_, _) =>
+        {
+            CancelBodyRequest();
+            ForgetImages();
+        };
         WireAttachmentDrag(ThreadAttachmentsList);
         WireAttachmentDrag(ConversationBeforeList);
         WireAttachmentDrag(SelectedConversationHost);
@@ -413,21 +440,24 @@ public partial class MailShellView : UserControl
 
     private async void OnComposeClick(object? sender, RoutedEventArgs e)
     {
+        if (_queueingDraft || RequireBrowse().SavedScopeUnavailable) return;
         try
         {
-            await MaybeDiscardBlankDraftAsync().ConfigureAwait(true);
+            using var change = await LeaveComposerAsync().ConfigureAwait(true);
             if (!await EnsureComposeAccountAsync().ConfigureAwait(true))
             {
-                SetStatus("Add an Account before composing.");
+                SetStatus(RequireBrowse().SavedScopeUnavailable
+                    ? "Choose a mailbox before composing." : "Add an Account before composing.");
                 return;
             }
 
-            RequireCompose().StartNewDraft();
             await RequireCompose().LoadRecentAddressesAsync().ConfigureAwait(true);
+            RequireCompose().StartNewDraft();
             ClearComposeFields();
             ApplyComposeSignature();
             ShowComposeSurface();
             BindLists();
+            change.Dispose();
             ComposeToBox.Focus();
         }
         catch (Exception ex)
@@ -573,16 +603,20 @@ public partial class MailShellView : UserControl
         }
     }
 
-    private void OnComposeTextChanged(object? sender, TextChangedEventArgs e)
+    private void OnComposeTextChanging(object? sender, TextChangingEventArgs e)
     {
-        if (_suppressSelectionHandlers)
-        {
-            return;
-        }
-
+        // Track the revision synchronously. A delayed TextChanged for an
+        // edit already captured by Send cannot invalidate that confirmation.
+        if (_suppressSelectionHandlers) return;
+        _composeRevision++;
         _composeDirty = true;
         _autosaveTimer.Stop();
         _autosaveTimer.Start();
+    }
+
+    private void OnComposeTextChanged(object? sender, TextChangedEventArgs e)
+    {
+        if (_suppressSelectionHandlers) return;
         if (sender is TextBox box
             && (box == ComposeToBox || box == ComposeCcBox || box == ComposeBccBox))
         {
@@ -601,12 +635,12 @@ public partial class MailShellView : UserControl
 
     private async Task AutosaveComposeAsync()
     {
-        if (!_composeDirty || ComposeSurface is null || !ComposeSurface.IsVisible)
+        if (_draftConflict is not null || _editorChange is not null || _queueingDraft || _changingSender || !_composeDirty || ComposeSurface is null || !ComposeSurface.IsVisible)
         {
             return;
         }
 
-        if (IsComposeBlank() && RequireCompose().SelectedDraftId is null)
+        if (RequireCompose().CanSkipBlankDraft && IsComposeBlank())
         {
             return;
         }
@@ -630,48 +664,61 @@ public partial class MailShellView : UserControl
             return;
         }
 
-        await compose
-            .SaveDraftAsync(
-                ComposeToBox.Text ?? string.Empty,
-                ComposeSubjectBox.Text ?? string.Empty,
-                ComposeBodyBox.Text ?? string.Empty,
-                ComposeCcBox.Text ?? string.Empty,
-                ComposeBccBox.Text ?? string.Empty,
-                string.IsNullOrWhiteSpace(ComposeHtmlBox.Text) ? null : ComposeHtmlBox.Text)
-            .ConfigureAwait(true);
-        _composeDirty = false;
+        var revision = _composeRevision;
+        var context = compose.DraftContext;
+        var fields = ReadEditor();
+        if (_draftConflict is not null)
+            throw new InvalidOperationException("Resolve the draft conflict before saving.");
+        try
+        {
+            await compose.SaveDraftAsync(fields.To, fields.Subject, fields.Text, fields.Cc, fields.Bcc, fields.Html)
+                .ConfigureAwait(true);
+        }
+        catch (InvalidOperationException)
+        {
+            if (context == compose.DraftContext) await DetectDraftConflictAsync().ConfigureAwait(true);
+            throw;
+        }
+        if (context == compose.DraftContext && revision == _composeRevision && fields == ReadEditor())
+            _composeDirty = false;
     }
     private async void OnAttachDraftClick(object? sender, RoutedEventArgs e)
     {
         var compose = RequireCompose();
-        if (compose.SelectedAccountId is null)
-        {
-            return;
-        }
-
-        if (compose.SelectedDraftId is null)
-        {
-            await SaveComposeDraftAsync().ConfigureAwait(true);
-        }
-
         var top = TopLevel.GetTopLevel(this);
-        if (top is null)
+        if (_draftConflict is not null || _editorChange is not null || _queueingDraft || _changingSender || compose.IsChoosingAttachments || compose.SelectedAccountId is null || top is null)
         {
             return;
         }
 
-        var files = await top.StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
-        {
-            AllowMultiple = true,
-            Title = "Attach file",
-        }).ConfigureAwait(true);
         try
         {
-            await AttachStorageFilesAsync(files).ConfigureAwait(true);
+            using var original = compose.BeginAttachmentSelection();
+            await original.EnsureSavedAsync(SaveComposeDraftAsync).ConfigureAwait(true);
+            var files = await top.StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
+            {
+                AllowMultiple = true,
+                Title = "Attach file",
+            }).ConfigureAwait(true);
+            try { await AttachSelectionAsync(original, files).ConfigureAwait(true); }
+            finally
+            {
+                foreach (var file in files) ReleasePickerItem(file);
+            }
         }
-        catch (Exception ex)
+        catch (Exception)
         {
-            SetStatus(ex.Message);
+            await ShowAttachmentFailureAsync().ConfigureAwait(true);
+        }
+    }
+
+    private static void ReleasePickerItem(IStorageFile file)
+    {
+        try { file.Dispose(); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ObjectDisposedException)
+        {
+            // A platform handle may have already been revoked. Its release
+            // cannot change the outcome of a completed Draft transaction.
         }
     }
 
@@ -712,44 +759,61 @@ public partial class MailShellView : UserControl
         {
             await AttachStorageFilesAsync(dropped).ConfigureAwait(true);
         }
-        catch (Exception ex)
+        catch (Exception)
         {
-            SetStatus(ex.Message);
+            await ShowAttachmentFailureAsync().ConfigureAwait(true);
         }
     }
 
     private async Task AttachStorageFilesAsync(IReadOnlyList<IStorageFile> files)
     {
-        if (files.Count == 0)
-        {
-            return;
-        }
-
         var compose = RequireCompose();
-        if (compose.SelectedAccountId is null)
-        {
+        if (_draftConflict is not null || _editorChange is not null || _queueingDraft || _changingSender || compose.IsChoosingAttachments || compose.SelectedAccountId is null || files.Count == 0)
             return;
-        }
+        using var original = compose.BeginAttachmentSelection();
+        await AttachSelectionAsync(original, files).ConfigureAwait(true);
+    }
 
-        if (compose.SelectedDraftId is null)
-        {
-            await SaveComposeDraftAsync().ConfigureAwait(true);
-        }
-
-        foreach (var file in files)
-        {
-            await using var stream = await file.OpenReadAsync().ConfigureAwait(true);
-            using var memory = new MemoryStream();
-            await stream.CopyToAsync(memory).ConfigureAwait(true);
-            await compose
-                .AddDraftAttachmentAsync(
-                    file.Name,
-                    AttachmentContentType.FromFileName(file.Name),
-                    memory.ToArray())
-                .ConfigureAwait(true);
-        }
-
+    private async Task AttachSelectionAsync(ComposeOutboxShell.AttachmentSelection original,
+        IReadOnlyList<IStorageFile> files)
+    {
+        if (files.Count == 0) return;
+        await original.EnsureSavedAsync(SaveComposeDraftAsync).ConfigureAwait(true);
+        var sources = files.Select(file => new DraftAttachmentSource(file.Name,
+            AttachmentContentType.FromFileName(file.Name), async ct =>
+                await Dispatcher.UIThread.InvokeAsync(() =>
+                {
+                    original.CheckCurrent();
+                    ct.ThrowIfCancellationRequested();
+                    return file.OpenReadAsync();
+                }))).ToArray();
+        await original.AddAsync(sources).ConfigureAwait(true);
+        ClearAttachmentIssue();
         BindLists();
+    }
+
+    private void ClearAttachmentIssue()
+    {
+        DraftAttachmentIssue.IsVisible = false;
+        SendDraftButton.IsEnabled = _draftConflict is null;
+    }
+
+    private void OnConfirmAttachmentListClick(object? sender, RoutedEventArgs e)
+    {
+        if (_draftConflict is not null || RequireCompose().IsChoosingAttachments) return;
+        ClearAttachmentIssue();
+        SetStatus("Only the listed attachments will be sent.");
+        RestoreEditorFocus();
+    }
+
+    private async Task ShowAttachmentFailureAsync()
+    {
+        if (!ComposeSurface.IsEffectivelyVisible || _draftConflict is not null) return;
+        DraftAttachmentIssue.IsVisible = true;
+        SendDraftButton.IsEnabled = false;
+        SetStatus("Could not add all files. Review draft attachments.");
+        if (await DetectDraftConflictAsync().ConfigureAwait(true) && _draftConflict is not null)
+            DraftAttachmentIssue.IsVisible = false;
     }
 
     private async void OnComposePaste(object? source)
@@ -758,17 +822,20 @@ public partial class MailShellView : UserControl
         {
             var top = TopLevel.GetTopLevel(this);
             var clipboard = top?.Clipboard;
-            if (clipboard is null)
+            var compose = RequireCompose();
+            if (_draftConflict is not null || _editorChange is not null || _queueingDraft || _changingSender || compose.IsChoosingAttachments || clipboard is null || compose.SelectedAccountId is null)
             {
                 return;
             }
 
+            using var original = compose.BeginAttachmentSelection();
             var textBox = FindContainingTextBox(source);
             var headerField = IsComposeHeaderField(source);
             var files = (await clipboard.TryGetFilesAsync().ConfigureAwait(true))?
                 .OfType<IStorageFile>()
                 .ToList();
             var text = await clipboard.TryGetTextAsync().ConfigureAwait(true);
+            original.CheckCurrent();
             var kind = MailShellFormatting.ClassifyComposePaste(
                 headerField,
                 files is { Count: > 0 },
@@ -776,7 +843,7 @@ public partial class MailShellView : UserControl
                 hasBitmap: true);
             if (kind == ComposePasteKind.AttachFiles && files is { Count: > 0 })
             {
-                await AttachStorageFilesAsync(files).ConfigureAwait(true);
+                await AttachSelectionAsync(original, files).ConfigureAwait(true);
                 return;
             }
 
@@ -798,20 +865,11 @@ public partial class MailShellView : UserControl
                 using var memory = new MemoryStream();
                 bitmap.Save(memory, PngBitmapEncoderOptions.Default);
                 var name = $"image-{DateTime.Now:yyyyMMdd-HHmmss}.png";
-                var compose = RequireCompose();
-                if (compose.SelectedAccountId is null)
-                {
-                    return;
-                }
-
-                if (compose.SelectedDraftId is null)
-                {
-                    await SaveComposeDraftAsync().ConfigureAwait(true);
-                }
-
-                await compose
-                    .AddDraftAttachmentAsync(name, AttachmentContentType.FromFileName(name), memory.ToArray())
-                    .ConfigureAwait(true);
+                await original.EnsureSavedAsync(SaveComposeDraftAsync).ConfigureAwait(true);
+                memory.Position = 0;
+                await original.AddAsync([new(name, AttachmentContentType.FromFileName(name),
+                    _ => Task.FromResult<Stream>(memory))]).ConfigureAwait(true);
+                ClearAttachmentIssue();
                 BindLists();
             }
             finally
@@ -819,9 +877,9 @@ public partial class MailShellView : UserControl
                 bitmap.Dispose();
             }
         }
-        catch (Exception ex)
+        catch (Exception)
         {
-            SetStatus(ex.Message);
+            await ShowAttachmentFailureAsync().ConfigureAwait(true);
         }
     }
 
@@ -868,23 +926,53 @@ public partial class MailShellView : UserControl
 
     private async void OnRemoveDraftAttachmentClick(object? sender, RoutedEventArgs e)
     {
+        if (_draftConflict is not null || _editorChange is not null || _queueingDraft || _changingSender) return;
         var compose = RequireCompose();
+        if (compose.IsChoosingAttachments) return;
         if (sender is not Button { DataContext: DraftAttachmentInfo attachment })
         {
             return;
         }
 
-        await compose.RemoveDraftAttachmentAsync(attachment.Id).ConfigureAwait(true);
-        BindLists();
+        try
+        {
+            await compose.RemoveDraftAttachmentAsync(attachment.Id).ConfigureAwait(true);
+            BindLists();
+        }
+        catch (Exception ex) { SetStatus(ex.Message); }
     }
+
+    private bool _queueingDraft;
+    private bool _changingSender;
 
     private async void OnSendDraftClick(object? sender, RoutedEventArgs e)
     {
+        if (_draftConflict is not null || _editorChange is not null || _queueingDraft || _changingSender)
+            return;
+        var compose = RequireCompose();
+        if (DraftAttachmentIssue.IsVisible)
+        {
+            SetStatus("Check the attachment list before sending.");
+            ConfirmAttachmentListButton.Focus();
+            return;
+        }
+        if (compose.IsChoosingAttachments)
+        {
+            SetStatus("Wait for the current attachments to finish saving.");
+            return;
+        }
+        var context = compose.DraftContext;
+        var reviewedFiles = compose.DraftAttachments.Select(a => a.Id).ToArray();
+        var fields = ReadEditor();
+        var revision = _composeRevision;
+        _queueingDraft = true;
+        _autosaveTimer.Stop();
+        ComposeSurface.IsEnabled = false;
         try
         {
+            if (reviewedFiles.Length != 0 && await DetectDraftConflictAsync().ConfigureAwait(true)) return;
             await SaveComposeDraftAsync().ConfigureAwait(true);
-            var compose = RequireCompose();
-            if (compose.SelectedDraftId is not { } draftId)
+            if (compose.DraftContext != context || compose.SelectedDraft is not { } reviewed)
             {
                 return;
             }
@@ -896,6 +984,7 @@ public partial class MailShellView : UserControl
             if (recipientError.Length > 0)
             {
                 SetStatus(recipientError);
+                ComposeSurface.IsEnabled = true;
                 ComposeToBox?.Focus();
                 return;
             }
@@ -912,7 +1001,7 @@ public partial class MailShellView : UserControl
             if (MailShellFormatting.NeedsEmptyBodyConfirm(
                     ComposeBodyBox.Text,
                     CurrentComposeSignature(),
-                    compose.DraftAttachments.Count,
+                    reviewedFiles.Length,
                     ComposeHtmlBox.Text)
                 && !await ConfirmAsync(
                         "No message",
@@ -922,16 +1011,40 @@ public partial class MailShellView : UserControl
                 return;
             }
 
-            await compose.SendAsync(draftId).ConfigureAwait(true);
-            await RequireBrowse().LoadAccountsAsync().ConfigureAwait(true);
-            ClearComposeFields();
-            ShowReadSurface();
+            if (compose.DraftContext != context || compose.SelectedDraftId != reviewed.Id)
+                return;
+            // A saved draft now prevents rebinding, but the picker may predate it.
+            if (ComposeFromBox.SelectedItem is AccountInfo displayed)
+            {
+                if (displayed.Id != reviewed.AccountId)
+                    throw new InvalidOperationException("Review the sender before sending.");
+                await compose.CheckSenderAsync(displayed).ConfigureAwait(true);
+            }
+            if (revision != _composeRevision || fields != ReadEditor())
+                throw new InvalidOperationException("Draft changed during confirmation. Review it before sending.");
+            var (consumed, refreshFailed) = await compose.SendAsync(reviewed, reviewedFiles).ConfigureAwait(true);
+            if (consumed && compose.DraftContext == context + 1 && compose.SelectedDraftId is null)
+            {
+                ClearComposeFields();
+                ShowReadSurface();
+            }
+            try { await RequireBrowse().LoadAccountsAsync().ConfigureAwait(true); }
+            catch (Exception) { refreshFailed = true; }
             BindLists();
-            SetStatus("Queued in Outbox. Sync to send.");
+            SetStatus(refreshFailed ? "Queued in Outbox. Could not refresh the lists. Check Outbox before sending again."
+                : "Queued in Outbox. Sync to send.");
         }
         catch (Exception ex)
         {
+            if (ex is InvalidOperationException && context == compose.DraftContext)
+                await DetectDraftConflictAsync().ConfigureAwait(true);
             SetStatus(ex.Message);
+        }
+        finally
+        {
+            ComposeSurface.IsEnabled = true;
+            _queueingDraft = false;
+            if (_draftConflict is null && _composeDirty && ComposeSurface.IsVisible) _autosaveTimer.Start();
         }
     }
 
@@ -953,16 +1066,27 @@ public partial class MailShellView : UserControl
             return;
         }
 
+        if (_draftConflict is not null || _editorChange is not null || _changingSender || _queueingDraft || compose.IsChoosingAttachments || compose.DraftAttachments.Count != 0)
+        {
+            RestoreFromSelection();
+            SetStatus("Keep this sender while attaching or sending files. Remove all attachments before changing From.");
+            return;
+        }
+
+        _changingSender = true;
+        ComposeSurface.IsEnabled = false;
+        _autosaveTimer.Stop();
         try
         {
             var previousSignature = CurrentComposeSignature();
+            var context = compose.DraftContext;
             if (_composeDirty && !IsComposeBlank())
             {
                 await SaveComposeDraftAsync().ConfigureAwait(true);
             }
 
-            await compose.SelectAccountAsync(account.Id).ConfigureAwait(true);
-            await compose.RememberLastFromAsync(account.Id).ConfigureAwait(true);
+            if (context != compose.DraftContext) return;
+            await compose.ChangeSenderAsync(account).ConfigureAwait(true);
             if (ComposeBodyBox is not null)
             {
                 ComposeBodyBox.Text = MailSignature.Replace(
@@ -973,33 +1097,80 @@ public partial class MailShellView : UserControl
 
             _composeDirty = !IsComposeBlank();
             BindLists();
+            SetStatus(string.Empty);
+            await compose.RememberLastFromAsync(account.Id).ConfigureAwait(true);
         }
         catch (Exception ex)
         {
+            RestoreFromSelection();
+            if (ex is InvalidOperationException) await DetectDraftConflictAsync().ConfigureAwait(true);
             SetStatus(ex.Message);
+        }
+        finally
+        {
+            _changingSender = false;
+            ComposeSurface.IsEnabled = true;
+            if (_draftConflict is null && _composeDirty && ComposeSurface.IsVisible) _autosaveTimer.Start();
+        }
+
+        void RestoreFromSelection()
+        {
+            _suppressSelectionHandlers = true;
+            try
+            {
+                ComposeFromBox.SelectedItem = RequireBrowse().Accounts.FirstOrDefault(a => a.Id == compose.SelectedAccountId);
+            }
+            finally { _suppressSelectionHandlers = false; }
         }
     }
 
     private async void OnDiscardDraftClick(object? sender, RoutedEventArgs e)
     {
-        if (!IsComposeBlank()
-            && !await ConfirmAsync(
-                    "Discard Draft",
-                    "Discard this Draft? Unsent changes will be lost.",
-                    "Discard").ConfigureAwait(true))
+        if (_queueingDraft || _changingSender || _editorChange is not null) return;
+        if (_draftConflict is not null)
         {
+            await CloseLocalVersionAsync().ConfigureAwait(true);
             return;
         }
-
         var compose = RequireCompose();
-        if (compose.SelectedDraftId is { } draftId)
+        var context = compose.DraftContext;
+        var draft = compose.SelectedDraft;
+        var files = compose.DraftAttachments;
+        var revision = _composeRevision;
+        var fields = ReadEditor();
+        try
         {
-            await compose.DiscardDraftAsync(draftId).ConfigureAwait(true);
-        }
+            using var change = BeginEditorChange();
+            if (!IsComposeBlank()
+                && !await ConfirmAsync(
+                        "Discard Draft",
+                        "Discard this Draft? Unsent changes will be lost.",
+                        "Discard").ConfigureAwait(true))
+                return;
 
-        ClearComposeFields();
-        ShowReadSurface();
-        BindLists();
+            if (revision != _composeRevision || fields != ReadEditor() ||
+                compose.DraftContext != context || draft != compose.SelectedDraft ||
+                files != compose.DraftAttachments || compose.IsChoosingAttachments ||
+                (draft is null && !compose.CanSkipBlankDraft))
+                throw new InvalidOperationException("Draft changed. Check it before discarding.");
+            if (draft is not null)
+            {
+                await compose.DiscardDraftAsync(draft.Id).ConfigureAwait(true);
+                if (compose.DraftContext != context + 1 || compose.SelectedDraftId is not null) return;
+            }
+            if (revision != _composeRevision || fields != ReadEditor())
+                throw new InvalidOperationException("Draft changed. Check it before discarding.");
+            change.Saved = true;
+            ClearComposeFields();
+            ShowReadSurface();
+            BindLists();
+        }
+        catch (Exception ex)
+        {
+            if (ex is InvalidOperationException && context == compose.DraftContext)
+                await DetectDraftConflictAsync().ConfigureAwait(true);
+            SetStatus(ex.Message);
+        }
     }
 
     private async void OnRetryOutboxClick(object? sender, RoutedEventArgs e)
@@ -1016,28 +1187,12 @@ public partial class MailShellView : UserControl
 
     private async Task RetrySelectedOutboxAsync()
     {
-        var compose = RequireCompose();
-        if (SelectedOutboxItem() is { State: OutboxItemState.Failed } item)
-        {
-            await compose.RetryOutboxItemAsync(item.Id).ConfigureAwait(true);
-            await RequireBrowse().LoadAccountsAsync().ConfigureAwait(true);
-            BindLists();
-            SetStatus("Queued in Outbox. Sync to send.");
+        if (SelectedOutboxItem() is not { HistoryDamaged: false, State: OutboxItemState.Failed } item)
             return;
-        }
-
-        var count = await compose.RetryFailedOutboxAsync().ConfigureAwait(true);
-        if (count == 0)
-        {
-            return;
-        }
-
+        await RequireCompose().RetryOutboxItemAsync(item).ConfigureAwait(true);
         await RequireBrowse().LoadAccountsAsync().ConfigureAwait(true);
         BindLists();
-        SetStatus(
-            count == 1
-                ? "Retried 1 message. Sync to send."
-                : "Retried " + count + " messages. Sync to send.");
+        SetStatus("Queued in Outbox. Sync to send.");
     }
 
     private async void OnDiscardOutboxClick(object? sender, RoutedEventArgs e)
@@ -1059,7 +1214,14 @@ public partial class MailShellView : UserControl
             return;
         }
 
-        await RequireCompose().DiscardOutboxItemAsync(item.Id).ConfigureAwait(true);
+        if (item.HistoryDamaged || item.State is OutboxItemState.Sending or OutboxItemState.Accepted)
+            return;
+        if (item.State == OutboxItemState.Unconfirmed
+            && !await ConfirmAsync("Discard local copy?",
+                DeliverySummary(item) + "Delivery is still unconfirmed. This removes the local Message and attachments. It cannot recall a sent Message.",
+                "Discard").ConfigureAwait(true))
+            return;
+        await RequireCompose().DiscardOutboxItemAsync(item).ConfigureAwait(true);
         await RequireBrowse().LoadAccountsAsync().ConfigureAwait(true);
         BindLists();
     }
@@ -1068,7 +1230,7 @@ public partial class MailShellView : UserControl
     {
         var browse = RequireBrowse();
         SetStatus(string.Empty);
-        if (!await EnsureAccountContextAsync().ConfigureAwait(true))
+        if (!await EnsureAccountContextAsync(sender).ConfigureAwait(true))
         {
             SetStatus("Select an Account before creating a Mailbox.");
             return;
@@ -1076,6 +1238,7 @@ public partial class MailShellView : UserControl
 
         try
         {
+            var verify = browse.CaptureSelectionCheck();
             var dialog = new NewMailboxDialog();
             var name = await AvaloniaOverlayDialog.ShowAsync(this, dialog, dialog.Completion)
                 .ConfigureAwait(true);
@@ -1084,6 +1247,7 @@ public partial class MailShellView : UserControl
                 return;
             }
 
+            verify();
             await browse.CreateMailboxAsync(name).ConfigureAwait(true);
             BindLists();
         }
@@ -1102,7 +1266,7 @@ public partial class MailShellView : UserControl
 
         var browse = RequireBrowse();
         SetStatus(string.Empty);
-        await EnsureAccountContextAsync().ConfigureAwait(true);
+        await EnsureAccountContextAsync(sender).ConfigureAwait(true);
         if (browse.SelectedMailboxId is null)
         {
             SetStatus("Select a Mailbox before renaming it.");
@@ -1111,6 +1275,7 @@ public partial class MailShellView : UserControl
 
         try
         {
+            var verify = browse.CaptureSelectionCheck();
             var dialog = new RenameMailboxDialog();
             var name = await AvaloniaOverlayDialog.ShowAsync(this, dialog, dialog.Completion)
                 .ConfigureAwait(true);
@@ -1119,6 +1284,7 @@ public partial class MailShellView : UserControl
                 return;
             }
 
+            verify();
             await browse.RenameMailboxAsync(name).ConfigureAwait(true);
             BindLists();
         }
@@ -1132,23 +1298,24 @@ public partial class MailShellView : UserControl
     {
         var browse = RequireBrowse();
         SetStatus(string.Empty);
-        await EnsureAccountContextAsync().ConfigureAwait(true);
+        await EnsureAccountContextAsync(sender).ConfigureAwait(true);
         if (browse.SelectedMailboxId is null)
         {
             SetStatus("Select a Mailbox before deleting it.");
             return;
         }
 
-        if (!await ConfirmAsync(
-                "Delete Mailbox",
-                "Delete this Mailbox and its local Messages? This cannot be undone.",
-                "Delete").ConfigureAwait(true))
-        {
-            return;
-        }
-
         try
         {
+            var verify = browse.CaptureSelectionCheck();
+            var box = browse.Mailboxes.Single(m => m.Id == browse.SelectedMailboxId);
+            if (!await ConfirmAsync(
+                    "Delete Mailbox",
+                    $"Delete {box.Path} and its Messages from the server and this device? This cannot be undone.",
+                    "Delete").ConfigureAwait(true))
+                return;
+
+            verify();
             await browse.DeleteMailboxAsync().ConfigureAwait(true);
             BindLists();
         }
@@ -1182,7 +1349,8 @@ public partial class MailShellView : UserControl
         {
             await browse.LoadAccountsAsync().ConfigureAwait(true);
             await browse.SelectAccountAsync(dialog.CreatedAccount.Id).ConfigureAwait(true);
-            await RequireCompose().SelectAccountAsync(dialog.CreatedAccount.Id).ConfigureAwait(true);
+            if (!ComposeSurface.IsVisible)
+                await RequireCompose().SelectAccountAsync(dialog.CreatedAccount.Id).ConfigureAwait(true);
             var inbox = browse.Mailboxes.FirstOrDefault(mailbox => mailbox.Role == MailboxRole.Inbox);
             if (inbox is not null)
             {
@@ -1202,7 +1370,7 @@ public partial class MailShellView : UserControl
     private async void OnEditAccountClick(object? sender, RoutedEventArgs e)
     {
         SetStatus(string.Empty);
-        var account = CurrentAccount();
+        var account = CurrentAccount(sender);
         if (account is null)
         {
             SetStatus("Select an Account to edit.");
@@ -1239,7 +1407,8 @@ public partial class MailShellView : UserControl
             if (browse.SelectedAccountId is { } selectedId)
             {
                 await browse.SelectAccountAsync(selectedId).ConfigureAwait(true);
-                await RequireCompose().SelectAccountAsync(selectedId).ConfigureAwait(true);
+                if (!ComposeSurface.IsVisible)
+                    await RequireCompose().SelectAccountAsync(selectedId).ConfigureAwait(true);
             }
 
             BindLists();
@@ -1256,7 +1425,7 @@ public partial class MailShellView : UserControl
     {
         var browse = RequireBrowse();
         SetStatus(string.Empty);
-        var account = CurrentAccount();
+        var account = CurrentAccount(sender);
         if (account is null)
         {
             SetStatus("Select an Account to remove.");
@@ -1271,7 +1440,13 @@ public partial class MailShellView : UserControl
                 return;
             }
 
-            if (browse.SelectedAccountId is { } accountId)
+            // Account management must not silently retarget the visible editor.
+            if (ComposeSurface.IsVisible)
+            {
+                if (RequireCompose().SelectedAccountId == account.Id)
+                    await DetectDraftConflictAsync(refresh: true).ConfigureAwait(true);
+            }
+            else if (browse.SelectedAccountId is { } accountId)
             {
                 await RequireCompose().SelectAccountAsync(accountId).ConfigureAwait(true);
             }
@@ -1302,11 +1477,20 @@ public partial class MailShellView : UserControl
             return;
         }
 
-        await MaybeDiscardBlankDraftAsync().ConfigureAwait(true);
-        var loaded = await RequireCompose().SelectDraftAsync(draft.Id).ConfigureAwait(true);
-        FillComposeFromDraft(loaded);
-        BindLists();
-        ComposeBodyBox.Focus();
+        try
+        {
+            using var change = await LeaveComposerAsync().ConfigureAwait(true);
+            var loaded = await RequireCompose().SelectDraftAsync(draft.Id).ConfigureAwait(true);
+            FillComposeFromDraft(loaded);
+            BindLists();
+            change.Dispose();
+            ComposeBodyBox.Focus();
+        }
+        catch (Exception ex)
+        {
+            RefreshComposeChrome();
+            SetStatus(ex.Message);
+        }
     }
     private async void OnNavSelectionChanged(object? sender, SelectionChangedEventArgs e)
     {
@@ -1338,7 +1522,7 @@ public partial class MailShellView : UserControl
                 return;
             }
 
-            await MaybeDiscardBlankDraftAsync().ConfigureAwait(true);
+            using var change = await LeaveComposerAsync().ConfigureAwait(true);
             var compose = RequireCompose();
             switch (item.Kind)
             {
@@ -1347,12 +1531,12 @@ public partial class MailShellView : UserControl
                     break;
                 case ShellNavKind.Account when item.AccountId is { } accountId:
                     await _browse.SelectAccountAsync(accountId).ConfigureAwait(true);
-                    await compose.SelectAccountAsync(accountId).ConfigureAwait(true);
                     var inbox = _browse.Mailboxes.FirstOrDefault(mailbox => mailbox.Role == MailboxRole.Inbox);
                     if (inbox is not null)
                     {
                         await _browse.SelectMailboxAsync(inbox.Id).ConfigureAwait(true);
                     }
+                    await compose.SelectAccountAsync(accountId).ConfigureAwait(true);
 
                     break;
                 case ShellNavKind.Mailbox when item.AccountId is { } mailboxAccountId && item.MailboxId is { } mailboxId:
@@ -1361,8 +1545,8 @@ public partial class MailShellView : UserControl
                         await _browse.SelectAccountAsync(mailboxAccountId).ConfigureAwait(true);
                     }
 
-                    await compose.SelectAccountAsync(mailboxAccountId).ConfigureAwait(true);
                     await _browse.SelectMailboxAsync(mailboxId).ConfigureAwait(true);
+                    await compose.SelectAccountAsync(mailboxAccountId).ConfigureAwait(true);
                     break;
                 case ShellNavKind.Outbox when item.AccountId is { } outboxAccountId:
                     await _browse.ShowOutboxAsync(outboxAccountId).ConfigureAwait(true);
@@ -1377,6 +1561,13 @@ public partial class MailShellView : UserControl
         {
             SetStatus(ex.Message);
         }
+    }
+
+    private void OnContextMenuOwnerLoaded(object? sender, RoutedEventArgs e)
+    {
+        // Avalonia raises Opening before it supplies PlacementTarget. Keep
+        // the actual recycled row as owner and read its current data on open.
+        if (sender is Control { ContextMenu: { } menu } row) menu.PlacementTarget = row;
     }
 
     private void OnNavContextMenuOpening(object? sender, CancelEventArgs e)
@@ -1394,7 +1585,6 @@ public partial class MailShellView : UserControl
             return;
         }
 
-        _navMenuItem = nav;
         foreach (var obj in menu.Items)
         {
             if (obj is not MenuItem item || item.Header is not string header)
@@ -1402,6 +1592,7 @@ public partial class MailShellView : UserControl
                 continue;
             }
 
+            item.Tag = nav;
             item.IsVisible = header switch
             {
                 "Edit Account" or "Remove Account" or "New Mailbox" =>
@@ -1427,6 +1618,12 @@ public partial class MailShellView : UserControl
 
     private void OnThreadMenuOpening(object? sender, CancelEventArgs e)
     {
+        if (_browse?.BatchActive == true)
+        {
+            e.Cancel = true;
+            return;
+        }
+
         if (sender is ContextMenu menu)
         {
             RebuildObjectMenu(menu.Items, ObjectMenuSurface.ThreadList, CurrentObjectMenuState());
@@ -1452,7 +1649,7 @@ public partial class MailShellView : UserControl
     private async void OnConversationCardMenuOpening(object? sender, CancelEventArgs e)
     {
         if (sender is not ContextMenu { PlacementTarget: Control { DataContext: ConversationCard card } } menu
-            || _browse is not { } browse
+            || _browse is not { BatchActive: false } browse
             || browse.ShowingOutbox)
         {
             e.Cancel = true;
@@ -1530,10 +1727,9 @@ public partial class MailShellView : UserControl
             return new ObjectMenuState();
         }
 
-        var unread = browse.Messages.Any(message => !message.IsRead)
-            || ThreadsList?.SelectedItem is ThreadRow { IsUnread: true };
-        var flagged = browse.Messages.Any(message => message.IsFlagged)
-            || ThreadsList?.SelectedItem is ThreadRow { IsFlagged: true };
+        var targets = browse.ActionMessages();
+        var unread = targets.Any(message => !message.IsRead);
+        var flagged = targets.Any(message => message.IsFlagged);
         return new ObjectMenuState
         {
             ShowingOutbox = browse.ShowingOutbox,
@@ -1546,7 +1742,9 @@ public partial class MailShellView : UserControl
             ConversationNewestFirst = browse.ConversationNewestFirst,
             AnyUnread = unread,
             AnyFlagged = flagged,
-            OutboxItemFailed = SelectedOutboxItem() is { State: OutboxItemState.Failed },
+            OutboxItemFailed = SelectedOutboxItem() is { HistoryDamaged: false, State: OutboxItemState.Failed },
+            OutboxItemBusy = SelectedOutboxItem() is { HistoryDamaged: true }
+                or { State: OutboxItemState.Sending or OutboxItemState.Accepted },
         };
     }
 
@@ -1642,6 +1840,23 @@ public partial class MailShellView : UserControl
 
     private void OnShellKeyDown(object? sender, KeyEventArgs e)
     {
+        if (HandleBatchKey(e)) return;
+        if (ThreadsList.IsFocused && e.KeyModifiers == KeyModifiers.None && e.Key is Key.Up or Key.Down)
+        {
+            // Focus initially lands on the list itself after Run, Escape or
+            // Done. Move to a real row, skipping the non-interactive date headers.
+            e.Handled = true;
+            var step = e.Key == Key.Down ? 1 : -1;
+            var index = ThreadsList.SelectedIndex;
+            if (step < 0 && index < 0) index = ThreadsList.ItemCount;
+            for (var i = index + step; i >= 0 && i < ThreadsList.ItemCount; i += step)
+            {
+                if (ThreadsList.Items[i] is not ThreadRow { IsGroupHeader: false }) continue;
+                ThreadsList.SelectedIndex = i;
+                break;
+            }
+            return;
+        }
         var composeSurface = ComposeSurface?.IsVisible == true;
         if (TryHandleAddressSuggestKey(e))
         {
@@ -1654,7 +1869,7 @@ public partial class MailShellView : UserControl
             return;
         }
 
-        if (composeSurface
+        if (composeSurface && _draftConflict is null
             && e.Key == Key.V
             && e.KeyModifiers == KeyModifiers.Control
             && IsInsideCompose(e.Source))
@@ -1737,7 +1952,7 @@ public partial class MailShellView : UserControl
 
     private void OnThreadListDoubleTapped(object? sender, TappedEventArgs e)
     {
-        if (ComposeSurface?.IsVisible == true)
+        if (_browse?.BatchActive == true || ComposeSurface?.IsVisible == true)
         {
             return;
         }
@@ -1782,7 +1997,7 @@ public partial class MailShellView : UserControl
 
         if (MessageHtmlView is { IsVisible: true })
         {
-            MessageHtmlView.Focus();
+            MessageHtmlView.Children.FirstOrDefault()?.Focus();
             return;
         }
 
@@ -2007,13 +2222,21 @@ public partial class MailShellView : UserControl
         return false;
     }
 
-    private void OnSearchTextChanged(object? sender, TextChangedEventArgs e)
+    private int? _editingSearchIn;
+
+    // TextChanging is synchronous, so an earlier query cannot finish and replace a
+    // newer keystroke between this edit and the debounce timer.
+    private void OnSearchTextChanging(object? sender, TextChangingEventArgs e)
     {
         if (_suppressSelectionHandlers)
         {
             return;
         }
 
+        _browse?.InvalidateSearch();
+        _editingSearchIn = _browse?.NavigationVersion;
+        if (_browse?.BatchActive == true) ExitBatch(focusList: false);
+        else if (_browse is not null) BatchModeButton.IsEnabled = false;
         _searchTimer.Stop();
         _searchTimer.Start();
         if (MessageSearchBox?.IsFocused == true)
@@ -2032,6 +2255,11 @@ public partial class MailShellView : UserControl
             return;
         }
 
+        if (_browse.SavedSearchNotice is not null)
+        {
+            HideSearchHistory();
+            return;
+        }
         var items = MailShellFormatting.MatchingRecentSearches(_browse.RecentSearches, MessageSearchBox.Text);
         SearchHistoryList.ItemsSource = items;
         SearchHistoryList.SelectedIndex = items.Count > 0 ? 0 : -1;
@@ -2140,9 +2368,11 @@ public partial class MailShellView : UserControl
         try
         {
             _searchTimer.Stop();
-            var query = toggle(browse.SearchQuery);
-            await browse.SearchAsync(query).ConfigureAwait(true);
-            await browse.RememberRecentSearchAsync(query).ConfigureAwait(true);
+            _editingSearchIn = null;
+            var query = toggle(MessageSearchBox?.Text ?? browse.SearchQuery);
+            var saved = browse.SavedSearchNotice is not null;
+            await ApplySearchInputAsync(query).ConfigureAwait(true);
+            if (!saved) await browse.RememberRecentSearchAsync(query).ConfigureAwait(true);
             BindAfterSearch();
         }
         catch (Exception ex)
@@ -2160,15 +2390,24 @@ public partial class MailShellView : UserControl
         }
 
         var query = MessageSearchBox.Text ?? string.Empty;
-        if (query == _browse.SearchQuery)
+        if (_editingSearchIn != _browse.NavigationVersion || (query == _browse.SearchQuery && !_browse.NeedsListingRefresh))
         {
+            _editingSearchIn = null;
+            BindBatchCommands();
             return;
         }
 
         try
         {
-            await _browse.SearchAsync(query).ConfigureAwait(true);
-            BindAfterSearch();
+            if (query == _browse.SearchQuery)
+                await _browse.RefreshAfterAccountWorkAsync().ConfigureAwait(true);
+            else
+                await ApplySearchInputAsync(query).ConfigureAwait(true);
+            if (MessageSearchBox.Text == query && _editingSearchIn == _browse.NavigationVersion)
+            {
+                _editingSearchIn = null;
+                BindAfterSearch();
+            }
         }
         catch (Exception ex)
         {
@@ -2249,7 +2488,8 @@ public partial class MailShellView : UserControl
 
         if (e.Key == Key.Escape)
         {
-            if (string.IsNullOrEmpty(MessageSearchBox.Text) && string.IsNullOrEmpty(RequireBrowse().SearchQuery))
+            if (string.IsNullOrEmpty(MessageSearchBox.Text) && string.IsNullOrEmpty(RequireBrowse().SearchQuery)
+                && RequireBrowse().SavedSearchNotice is null)
             {
                 return;
             }
@@ -2266,10 +2506,15 @@ public partial class MailShellView : UserControl
 
         _searchTimer.Stop();
         var query = MessageSearchBox.Text ?? string.Empty;
-        await RequireBrowse().SearchAsync(query).ConfigureAwait(true);
-        await RequireBrowse().RememberRecentSearchAsync(query).ConfigureAwait(true);
-        HideSearchHistory();
-        BindAfterSearch();
+        try
+        {
+            var saved = RequireBrowse().SavedSearchNotice is not null;
+            await ApplySearchInputAsync(query).ConfigureAwait(true);
+            if (!saved) await RequireBrowse().RememberRecentSearchAsync(query).ConfigureAwait(true);
+            HideSearchHistory();
+            BindAfterSearch();
+        }
+        catch (Exception ex) { SetStatus(ex.Message); }
     }
 
     private void MoveSearchHistory(int delta)
@@ -2296,6 +2541,12 @@ public partial class MailShellView : UserControl
     {
         if (_suppressSelectionHandlers || _browse is null)
         {
+            return;
+        }
+
+        if (_browse.BatchActive)
+        {
+            ReadBatchSelection();
             return;
         }
 
@@ -2330,7 +2581,7 @@ public partial class MailShellView : UserControl
         await OpenListedThreadRowAsync(row).ConfigureAwait(true);
     }
 
-    private async Task OpenListedThreadRowAsync(ThreadRow row)
+    private async Task<bool> OpenListedThreadRowAsync(ThreadRow row)
     {
         _findHitIndex = -1;
         _quotedExpanded = false;
@@ -2341,39 +2592,36 @@ public partial class MailShellView : UserControl
             var browse = RequireBrowse();
             if (ComposeSurface?.IsVisible == true
                 && MailShellFormatting.IsCurrentListRow(row, browse.SelectedThreadId, browse.SelectedMessageId))
-            {
-                return;
-            }
+                return false;
 
-            await MaybeDiscardBlankDraftAsync().ConfigureAwait(true);
+            using var change = await LeaveComposerAsync().ConfigureAwait(true);
             if (row.OutboxItem is { } outbox)
             {
                 ShowOutboxSurface(outbox);
-                return;
+                return false;
             }
 
+            if (row.OpenMessage is not { } open) return false;
+            var navigation = browse.NavigationVersion;
             if (row.Thread is { } thread)
-            {
                 await browse.OpenListedThreadAsync(thread.Latest.Id).ConfigureAwait(true);
-                await RequireCompose().SelectAccountAsync(thread.Latest.AccountId).ConfigureAwait(true);
-                ShowReadSurface();
-                BindLists();
-                return;
-            }
+            else
+                await browse.OpenSearchHitAsync(open.Id).ConfigureAwait(true);
 
-            if (row.SearchHit is { } hit)
-            {
-                await browse.OpenSearchHitAsync(hit.Id).ConfigureAwait(true);
-                await RequireCompose().SelectAccountAsync(hit.AccountId).ConfigureAwait(true);
-                ShowReadSurface();
-                BindLists();
-            }
+            if (navigation != browse.NavigationVersion || browse.SelectedMessageId != open.Id) return false;
+            await RequireCompose().SelectAccountAsync(open.AccountId).ConfigureAwait(true);
+            if (navigation != browse.NavigationVersion || browse.SelectedMessageId != open.Id) return false;
+            ShowReadSurface();
+            BindLists();
+            return true;
         }
         catch (Exception ex)
         {
             SetStatus(ex.Message);
+            return false;
         }
     }
+
     private async void OnConversationCardTapped(object? sender, TappedEventArgs e)
     {
         if (_suppressSelectionHandlers || _browse is null)
@@ -2509,12 +2757,18 @@ public partial class MailShellView : UserControl
             return;
         }
 
-        var compose = RequireCompose();
-        var draft = await start(compose, message.AccountId, message.Id).ConfigureAwait(true);
-        await compose.LoadRecentAddressesAsync().ConfigureAwait(true);
-        FillComposeFromDraft(draft);
-        BindLists();
-        FocusComposeAfterStart();
+        try
+        {
+            using var change = await LeaveComposerAsync().ConfigureAwait(true);
+            var compose = RequireCompose();
+            await compose.LoadRecentAddressesAsync().ConfigureAwait(true);
+            var draft = await start(compose, message.AccountId, message.Id).ConfigureAwait(true);
+            FillComposeFromDraft(draft);
+            BindLists();
+            change.Dispose();
+            FocusComposeAfterStart();
+        }
+        catch (Exception ex) { SetStatus(ex.Message); }
     }
 
     private void FocusComposeAfterStart()
@@ -2531,7 +2785,7 @@ public partial class MailShellView : UserControl
 
     private async void OnPinFavoriteClick(object? sender, RoutedEventArgs e)
     {
-        if (_navMenuItem?.MailboxId is not { } mailboxId)
+        if (sender is not MenuItem { Tag: ShellNavItem { MailboxId: { } mailboxId } })
         {
             return;
         }
@@ -2549,7 +2803,7 @@ public partial class MailShellView : UserControl
 
     private async void OnUnpinFavoriteClick(object? sender, RoutedEventArgs e)
     {
-        if (_navMenuItem?.MailboxId is not { } mailboxId)
+        if (sender is not MenuItem { Tag: ShellNavItem { MailboxId: { } mailboxId } })
         {
             return;
         }
@@ -2567,66 +2821,47 @@ public partial class MailShellView : UserControl
 
     private async void OnMarkMailboxReadClick(object? sender, RoutedEventArgs e)
     {
-        await EnsureAccountContextAsync().ConfigureAwait(true);
-        await RequireBrowse().MarkCurrentReadAsync().ConfigureAwait(true);
-        BindLists();
+        try
+        {
+            if (!await EnsureAccountContextAsync(sender).ConfigureAwait(true)) return;
+            await RequireBrowse().MarkCurrentReadAsync().ConfigureAwait(true);
+            BindLists();
+        }
+        catch (Exception) { SetStatus("Could not update this Mailbox. Sync and check the read state."); }
     }
 
-    private async void OnMarkUnreadClick(object? sender, RoutedEventArgs e)
+    private async void OnMarkUnreadClick(object? sender, RoutedEventArgs e) =>
+        await ChangeFlagsAsync(sender, e, flag: false, unread: false).ConfigureAwait(true);
+
+    private async void OnMarkUnreadShortcut(object? sender, RoutedEventArgs e) =>
+        await ChangeFlagsAsync(sender, e, flag: false, unread: true).ConfigureAwait(true);
+
+    private async void OnFlagClick(object? sender, RoutedEventArgs e) =>
+        await ChangeFlagsAsync(sender, e, flag: true, unread: false).ConfigureAwait(true);
+
+    private async Task ChangeFlagsAsync(object? sender, RoutedEventArgs e, bool flag, bool unread)
     {
-        if (IsNavFocused())
+        if (IsNavFocused() && sender is not MenuItem)
         {
-            OnMarkMailboxReadClick(sender, e);
+            if (!flag) OnMarkMailboxReadClick(sender, e);
             return;
         }
 
         var browse = RequireBrowse();
-        if (browse.SelectedMessageId is null && browse.SelectedThreadId is null)
+        if (browse.BatchActive || (browse.SelectedMessageId is null && browse.SelectedThreadId is null)) return;
+        try
         {
-            return;
+            if (flag) await browse.ToggleSelectedFlagAsync().ConfigureAwait(true);
+            else if (unread) await browse.MarkSelectedUnreadAsync().ConfigureAwait(true);
+            else await browse.ToggleSelectedReadAsync().ConfigureAwait(true);
+            BindLists();
         }
-
-        await browse.ToggleSelectedReadAsync().ConfigureAwait(true);
-        BindLists();
-    }
-
-    private async void OnMarkUnreadShortcut(object? sender, RoutedEventArgs e)
-    {
-        if (IsNavFocused())
-        {
-            OnMarkMailboxReadClick(sender, e);
-            return;
-        }
-
-        var browse = RequireBrowse();
-        if (browse.SelectedMessageId is null && browse.SelectedThreadId is null)
-        {
-            return;
-        }
-
-        await browse.MarkSelectedUnreadAsync().ConfigureAwait(true);
-        BindLists();
-    }
-
-    private async void OnFlagClick(object? sender, RoutedEventArgs e)
-    {
-        if (IsNavFocused())
-        {
-            return;
-        }
-
-        var browse = RequireBrowse();
-        if (browse.SelectedMessageId is null && browse.SelectedThreadId is null)
-        {
-            return;
-        }
-
-        await browse.ToggleSelectedFlagAsync().ConfigureAwait(true);
-        BindLists();
+        catch (Exception) { SetStatus("Could not update these Messages. Sync and check their flags."); }
     }
 
     private void OnThreadListPointerPressed(object? sender, PointerPressedEventArgs e)
     {
+        if (_browse?.BatchActive == true) return;
         var point = e.GetCurrentPoint(ThreadsList);
         if (FindAncestorData<ThreadRow>(e.Source) is not { } row
             || !MailShellFormatting.CanSelectThreadRow(row))
@@ -2679,16 +2914,20 @@ public partial class MailShellView : UserControl
         var press = _pendingThreadDrag;
         var row = _threadDragRow;
         ClearPendingThreadDrag();
+        if (_editingSearchIn is not null || RequireBrowse().DragTargets(row).Length == 0)
+        {
+            SetStatus("Results changed. Select the message again before dragging.");
+            return;
+        }
+
         var transfer = new DataTransfer();
         transfer.Add(DataTransferItem.Create(ThreadDragFormat, row));
         try
         {
-            var accountId = row.Thread?.Latest.AccountId ?? row.SearchHit?.AccountId;
-            var messageId = row.Thread?.Latest.Id ?? row.SearchHit?.Id;
-            if (accountId is { } dragAccountId && messageId is { } dragMessageId)
+            if (row.OpenMessage is { } message)
             {
                 var path = await RequireBrowse()
-                    .MaterializeMessageEmlAsync(dragAccountId, dragMessageId, row.Subject)
+                    .MaterializeMessageEmlAsync(message.AccountId, message.Id, message.Subject)
                     .ConfigureAwait(true);
                 var top = TopLevel.GetTopLevel(this);
                 if (!string.IsNullOrWhiteSpace(path) && top is not null)
@@ -2867,8 +3106,14 @@ public partial class MailShellView : UserControl
 
         try
         {
-            await OpenListedThreadRowAsync(row).ConfigureAwait(true);
             var browse = RequireBrowse();
+            var ids = browse.DragTargets(row);
+            if (_editingSearchIn is not null || ids.Length == 0)
+                throw new InvalidOperationException("Results changed. Select the message again before dragging.");
+            if (!await OpenListedThreadRowAsync(row).ConfigureAwait(true)) return;
+            if (_editingSearchIn is not null || browse.SelectedMessageId != row.OpenMessage?.Id
+                || !ids.SequenceEqual(browse.ActionMessages().Select(m => m.Id)))
+                throw new InvalidOperationException("Selection changed. Review it before moving or copying.");
             if (MailShellFormatting.ThreadNavDropCopies(kind, e.KeyModifiers.HasFlag(KeyModifiers.Control)))
             {
                 await browse.CopySelectedToMailboxAsync(target.MailboxId.Value).ConfigureAwait(true);
@@ -3120,6 +3365,7 @@ public partial class MailShellView : UserControl
 
         try
         {
+            var verify = browse.CaptureSelectionCheck(includeMessages: true);
             var destinations = await browse.ListMoveDestinationsAsync().ConfigureAwait(true);
             var currentMailboxId = browse.SelectedMailboxId
                 ?? browse.Messages.FirstOrDefault(m => m.Id == browse.SelectedMessageId)?.MailboxId;
@@ -3134,6 +3380,8 @@ public partial class MailShellView : UserControl
                 return;
             }
 
+            verify();
+            browse.CheckDestination(destinations.Single(b => b.Id == destinationId));
             await MoveSelectedToDestinationAsync(destinationId).ConfigureAwait(true);
         }
         catch (Exception ex)
@@ -3198,6 +3446,7 @@ public partial class MailShellView : UserControl
 
         try
         {
+            var verify = browse.CaptureSelectionCheck(includeMessages: true);
             var destinations = await browse.ListMoveDestinationsAsync().ConfigureAwait(true);
             var currentMailboxId = browse.SelectedMailboxId
                 ?? browse.Messages.FirstOrDefault(m => m.Id == browse.SelectedMessageId)?.MailboxId;
@@ -3213,6 +3462,8 @@ public partial class MailShellView : UserControl
                 return;
             }
 
+            verify();
+            browse.CheckDestination(destinations.Single(b => b.Id == destinationId));
             await CopySelectedToDestinationAsync(destinationId).ConfigureAwait(true);
         }
         catch (Exception ex)
@@ -3273,7 +3524,7 @@ public partial class MailShellView : UserControl
                 return;
             }
 
-            await MaybeDiscardBlankDraftAsync().ConfigureAwait(true);
+            using var change = await LeaveComposerAsync().ConfigureAwait(true);
             await browse.GoToMailboxRoleAsync(role).ConfigureAwait(true);
             ShowReadSurface();
             BindLists();
@@ -3308,11 +3559,13 @@ public partial class MailShellView : UserControl
 
             if (IsTrashScope(browse))
             {
+                var verify = browse.CaptureSelectionCheck(includeMessages: true);
                 if (!await ConfirmPermanentDeleteAsync().ConfigureAwait(true))
                 {
                     return;
                 }
 
+                verify();
                 await browse.PermanentlyDeleteSelectedAsync().ConfigureAwait(true);
                 SetStatus("Permanently deleted.");
             }
@@ -3418,46 +3671,35 @@ public partial class MailShellView : UserControl
         }
     }
 
-    private async void OnEmptyTrashClick(object? sender, RoutedEventArgs e)
+    private async void OnEmptyTrashClick(object? sender, RoutedEventArgs e) =>
+        await EmptyMailboxAsync(sender, MailboxRole.Trash).ConfigureAwait(true);
+
+    private async void OnEmptyJunkClick(object? sender, RoutedEventArgs e) =>
+        await EmptyMailboxAsync(sender, MailboxRole.Junk).ConfigureAwait(true);
+
+    private async Task EmptyMailboxAsync(object? sender, MailboxRole role)
     {
-        var browse = RequireBrowse();
-        await EnsureAccountContextAsync().ConfigureAwait(true);
-        if (browse.SelectedAccountId is null)
+        try
         {
-            return;
-        }
+            var browse = RequireBrowse();
+            if (!await EnsureAccountContextAsync(sender).ConfigureAwait(true)) return;
+            if (!browse.IsOnAccountRole(role))
+                throw new InvalidOperationException("Mailbox changed. Sync and select it again.");
+            var verify = browse.CaptureSelectionCheck();
+            if (!await ConfirmAsync($"Empty {role}",
+                    $"Permanently delete all Messages in {role}? This cannot be undone.",
+                    $"Empty {role}").ConfigureAwait(true))
+                return;
 
-        if (!await ConfirmAsync(
-                "Empty Trash",
-                "Permanently delete all Messages in Trash? This cannot be undone.",
-                "Empty Trash").ConfigureAwait(true))
+            verify();
+            if (role == MailboxRole.Trash) await browse.EmptyTrashAsync().ConfigureAwait(true);
+            else await browse.EmptyJunkAsync().ConfigureAwait(true);
+            BindLists();
+        }
+        catch (Exception)
         {
-            return;
+            SetStatus($"Could not confirm emptying {role}. Sync and check the Mailbox before retrying.");
         }
-
-        await browse.EmptyTrashAsync().ConfigureAwait(true);
-        BindLists();
-    }
-
-    private async void OnEmptyJunkClick(object? sender, RoutedEventArgs e)
-    {
-        var browse = RequireBrowse();
-        await EnsureAccountContextAsync().ConfigureAwait(true);
-        if (browse.SelectedAccountId is null)
-        {
-            return;
-        }
-
-        if (!await ConfirmAsync(
-                "Empty Junk",
-                "Permanently delete all Messages in Junk? This cannot be undone.",
-                "Empty Junk").ConfigureAwait(true))
-        {
-            return;
-        }
-
-        await browse.EmptyJunkAsync().ConfigureAwait(true);
-        BindLists();
     }
 
     private async Task RevealAndSelectNavAsync(ShellNavItem item)
@@ -3487,30 +3729,26 @@ public partial class MailShellView : UserControl
         Dispatcher.UIThread.Post(() => NavTree.ScrollIntoView(item));
     }
 
-    private async void OnNextUnreadClick(object? sender, RoutedEventArgs e)
+    private async void OnNextUnreadClick(object? sender, RoutedEventArgs e) =>
+        await OpenUnreadAsync(next: true).ConfigureAwait(true);
+
+    private async void OnPreviousUnreadClick(object? sender, RoutedEventArgs e) =>
+        await OpenUnreadAsync(next: false).ConfigureAwait(true);
+
+    private async Task OpenUnreadAsync(bool next)
     {
-        var browse = RequireBrowse();
-        await browse.SelectNextUnreadAsync().ConfigureAwait(true);
-        if (browse.SelectedMessageId is not null)
+        try
         {
-            await browse.RefreshConversationAsync().ConfigureAwait(true);
+            using var change = await LeaveComposerAsync().ConfigureAwait(true);
+            var browse = RequireBrowse();
+            if (next) await browse.SelectNextUnreadAsync().ConfigureAwait(true);
+            else await browse.SelectPreviousUnreadAsync().ConfigureAwait(true);
+            if (browse.SelectedMessageId is not null)
+                await browse.RefreshConversationAsync().ConfigureAwait(true);
+            ShowReadSurface();
+            BindLists();
         }
-
-        ShowReadSurface();
-        BindLists();
-    }
-
-    private async void OnPreviousUnreadClick(object? sender, RoutedEventArgs e)
-    {
-        var browse = RequireBrowse();
-        await browse.SelectPreviousUnreadAsync().ConfigureAwait(true);
-        if (browse.SelectedMessageId is not null)
-        {
-            await browse.RefreshConversationAsync().ConfigureAwait(true);
-        }
-
-        ShowReadSurface();
-        BindLists();
+        catch (Exception ex) { SetStatus(ex.Message); }
     }
 
     private async void OnExpandConversationClick(object? sender, RoutedEventArgs e)
@@ -3556,19 +3794,6 @@ public partial class MailShellView : UserControl
 
         await browse.SetConversationExpandedAsync(false).ConfigureAwait(true);
         BindLists();
-    }
-
-    private async void OnRetryBodyClick(object? sender, RoutedEventArgs e)
-    {
-        try
-        {
-            await RequireBrowse().RetrySelectedBodyAsync().ConfigureAwait(true);
-            BindLists();
-        }
-        catch (Exception ex)
-        {
-            SetStatus(ex.Message);
-        }
     }
 
     private void WireAttachmentDrag(Control? control)
@@ -3683,7 +3908,7 @@ public partial class MailShellView : UserControl
 
     private async void OnThreadAttachmentKeyDown(object? sender, KeyEventArgs e)
     {
-        if (e.Key != Key.Enter)
+        if (e.Key != Key.Enter || e.KeyModifiers != KeyModifiers.None)
         {
             return;
         }
@@ -3730,12 +3955,14 @@ public partial class MailShellView : UserControl
 
         try
         {
+            var version = browse.ReadingVersion;
             var folders = await top.StorageProvider.OpenFolderPickerAsync(new FolderPickerOpenOptions
             {
                 Title = "Save attachments",
                 AllowMultiple = false,
             }).ConfigureAwait(true);
-            var folder = folders.Count > 0 ? folders[0] : null;
+            using var folder = folders.Count > 0 ? folders[0] : null;
+            if (version != browse.ReadingVersion) return;
             var directory = folder?.TryGetLocalPath();
             if (string.IsNullOrWhiteSpace(directory))
             {
@@ -3743,12 +3970,45 @@ public partial class MailShellView : UserControl
             }
 
             var saved = await browse.SaveAllAttachmentsAsync(directory).ConfigureAwait(true);
-            SetStatus(saved == 1 ? "Saved 1 attachment." : $"Saved {saved} attachments.");
+            if (version == browse.ReadingVersion)
+                SetStatus(browse.AttachmentOpenError ?? (saved == 1 ? "Saved 1 attachment." : $"Saved {saved} attachments."));
         }
-        catch (Exception ex)
+        catch (Exception)
         {
-            SetStatus(ex.Message);
+            SetStatus("Attachments could not be saved.");
         }
+    }
+
+    private async Task SavePickedFileAsync(IStorageFile file, Func<Stream, CancellationToken, Task> write)
+    {
+        const string taken = "Choose a new file. Existing contents were not replaced.";
+        if (file.TryGetLocalPath() is { Length: > 0 } path)
+        {
+            try { await FileOutput.WriteNewAsync(path, write); }
+            catch (IOException) when (Path.Exists(path)) { SetStatus(taken); return; }
+        }
+        else
+        {
+            // Providers do not offer atomic rename. Prepare all bytes before opening the destination.
+            using var buffer = new MemoryStream();
+            await write(buffer, CancellationToken.None);
+            await using (var input = await file.OpenReadAsync())
+            {
+                if (await input.ReadAsync(new byte[1]) != 0) { SetStatus(taken); return; }
+            }
+            await using var output = await file.OpenWriteAsync();
+            try
+            {
+                await output.WriteAsync(buffer.GetBuffer().AsMemory(0, checked((int)buffer.Length)));
+                await output.FlushAsync();
+            }
+            catch
+            {
+                if (output.CanSeek) output.SetLength(0);
+                throw;
+            }
+        }
+        SetStatus("File saved.");
     }
 
     private async void OnSaveMessageEmlClick(object? sender, RoutedEventArgs e)
@@ -3767,7 +4027,8 @@ public partial class MailShellView : UserControl
 
         try
         {
-            var file = await top.StorageProvider.SaveFilePickerAsync(new FilePickerSaveOptions
+            var version = browse.ReadingVersion;
+            using var file = await top.StorageProvider.SaveFilePickerAsync(new FilePickerSaveOptions
             {
                 Title = "Save message",
                 SuggestedFileName = browse.SelectedMessageEmlFileName(),
@@ -3782,13 +4043,12 @@ public partial class MailShellView : UserControl
                 return;
             }
 
-            await using var stream = await file.OpenWriteAsync().ConfigureAwait(true);
-            await browse.ExportSelectedMessageAsync(stream).ConfigureAwait(true);
-            SetStatus("Saved " + browse.SelectedMessageEmlFileName() + ".");
+            if (version == browse.ReadingVersion)
+                await SavePickedFileAsync(file, browse.ExportSelectedMessageAsync);
         }
-        catch (Exception ex)
+        catch (Exception)
         {
-            SetStatus(ex.Message);
+            SetStatus("Message could not be saved. Check for unavailable attachments.");
         }
     }
 
@@ -3807,7 +4067,9 @@ public partial class MailShellView : UserControl
 
         try
         {
-            var file = await top.StorageProvider.SaveFilePickerAsync(new FilePickerSaveOptions
+            var browse = RequireBrowse();
+            var version = browse.ReadingVersion;
+            using var file = await top.StorageProvider.SaveFilePickerAsync(new FilePickerSaveOptions
             {
                 Title = "Save attachment",
                 SuggestedFileName = attachment.FileName,
@@ -3817,13 +4079,16 @@ public partial class MailShellView : UserControl
                 return;
             }
 
-            await using var stream = await file.OpenWriteAsync().ConfigureAwait(true);
-            await RequireBrowse().SaveAttachmentAsync(attachment.Id, stream).ConfigureAwait(true);
-            BindLists();
+            if (version != browse.ReadingVersion) return;
+            await SavePickedFileAsync(file, async (stream, token) =>
+            {
+                await browse.SaveAttachmentAsync(attachment.Id, stream, token);
+                if (browse.AttachmentOpenError is not null) throw new InvalidDataException();
+            });
         }
-        catch (Exception ex)
+        catch (Exception)
         {
-            SetStatus(ex.Message);
+            SetStatus("Attachment is unavailable or could not be saved.");
         }
     }
     private void ShowComposeSurface()
@@ -3837,18 +4102,54 @@ public partial class MailShellView : UserControl
     private void ShowOutboxSurface(OutboxItemInfo item)
     {
         SetPaneVisible(outbox: true);
+        if (_outboxPresentationId != item.Id)
+        {
+            _outboxPresentationId = item.Id;
+            OutboxSubjectScroll.ScrollToHome();
+            OutboxRecipientScroll.ScrollToHome();
+            OutboxBodyScroll.ScrollToHome();
+        }
         OutboxSubjectText.Text = MailShellFormatting.Subject(item.Subject);
-        OutboxToText.Text = MailShellFormatting.Recipients("To: ", item.ToAddresses);
-        OutboxToText.IsVisible = item.ToAddresses.Count > 0;
-        OutboxStateText.Text = item.State.ToString();
+        OutboxToText.Text = string.Join("\n", new[]
+        {
+            OutboxSender(item),
+            MailShellFormatting.Recipients("To: ", item.ToAddresses),
+            MailShellFormatting.Recipients("Cc: ", item.CcAddresses),
+            MailShellFormatting.Recipients("Bcc: ", item.BccAddresses),
+        }.Where(line => !string.IsNullOrEmpty(line)));
+        OutboxToText.IsVisible = OutboxToText.Text.Length > 0;
+        var state = item.HistoryDamaged ? "Paused. Delivery could not be verified." : item.State switch
+        {
+            OutboxItemState.Queued => "Queued. Sync to send this message.",
+            OutboxItemState.Sending => "Sending. Wait for the result before taking action.",
+            OutboxItemState.Failed => "Failed. Choose Retry in the menu or edit the message in Drafts.",
+            OutboxItemState.Unconfirmed => "Check delivery before taking action",
+            OutboxItemState.Accepted => "Accepted. Local cleanup is pending. This message will not be sent again.",
+            _ => item.State.ToString(),
+        };
+        OutboxStateText.Text = item.AttachmentCount == 0 ? state : $"{state} · Attachments: {item.AttachmentCount}";
+        OutboxMoreButton.IsVisible = !item.HistoryDamaged && item.State is not (OutboxItemState.Sending or OutboxItemState.Accepted);
+        OutboxCheckPanel.IsVisible = !item.HistoryDamaged && item.State == OutboxItemState.Unconfirmed;
+        FinishOutboxCleanupButton.IsVisible = !item.HistoryDamaged && item.State == OutboxItemState.Accepted;
+        EditFailedOutboxButton.IsVisible = !item.HistoryDamaged && item.State == OutboxItemState.Failed;
         OutboxErrorText.Text = item.ErrorMessage ?? string.Empty;
         OutboxErrorText.IsVisible = !string.IsNullOrEmpty(item.ErrorMessage);
-        OutboxTimelineText.Text = MailShellFormatting.OutboxTimeline(item);
+        var timeline = MailShellFormatting.OutboxTimeline(item);
+        if (timeline != OutboxTimelineText.Text)
+        {
+            OutboxTimelineText.Text = timeline;
+            Dispatcher.UIThread.Post(() =>
+            {
+                if (_outboxPresentationId == item.Id && OutboxTimelineText.Text == timeline)
+                    OutboxTimelineScroll.ScrollToEnd();
+            }, DispatcherPriority.Background);
+        }
         OutboxBodyBox.Text = item.BodyText;
     }
 
     private void SetPaneVisible(bool read = false, bool compose = false, bool outbox = false)
     {
+        if (!read) ForgetImages();
         if (ReadSurface is not null)
         {
             ReadSurface.IsVisible = read;
@@ -3872,6 +4173,8 @@ public partial class MailShellView : UserControl
 
     private void FillComposeFromDraft(DraftInfo draft)
     {
+        ClearAttachmentIssue();
+        _composeRevision++;
         _suppressSelectionHandlers = true;
         try
         {
@@ -3898,6 +4201,8 @@ public partial class MailShellView : UserControl
 
     private void ClearComposeFields()
     {
+        ClearAttachmentIssue();
+        _composeRevision++;
         _suppressSelectionHandlers = true;
         try
         {
@@ -4019,7 +4324,7 @@ public partial class MailShellView : UserControl
 
         try
         {
-            await RequireBrowse().SearchAsync(string.Empty).ConfigureAwait(true);
+            await ApplySearchInputAsync(string.Empty).ConfigureAwait(true);
             BindAfterSearch();
             if (focusList)
             {
@@ -4048,46 +4353,47 @@ public partial class MailShellView : UserControl
         });
     }
 
-    private void ScrollSelectedConversationIntoView()
+    // A new reply can replace the thread representative and can also insert
+    // cards above the selected one. Keep the same position relative to that
+    // Message, independent of the absolute ScrollViewer offset.
+    private double? CaptureReadingPosition(BrowseShell browse)
     {
-        if (ReadSurface?.IsVisible != true)
+        var y = ReadSurface?.IsVisible == true && SelectedConversationHost is { IsVisible: true } host
+            ? host.TranslatePoint(default, ReadingScroll)?.Y : null;
+        var searching = browse.SearchQuery.Length > 0;
+        if (!_showingSearch && searching && _readingScrollForMessageId is { } previous && y.HasValue)
+            _beforeSearch = (browse.NavigationVersion, previous, y.Value);
+        _showingSearch = searching;
+        var anchor = _readingScrollForMessageId == browse.SelectedMessageId ? y : null;
+        if (!searching && _beforeSearch is { } saved)
         {
-            return;
+            if (saved.Navigation == browse.NavigationVersion && saved.Message == browse.SelectedMessageId)
+                anchor = saved.Y;
+            _beforeSearch = null;
         }
 
-        var messageId = RequireBrowse().SelectedMessageId;
-        if (messageId == _readingScrollForMessageId)
-        {
-            return;
-        }
+        return anchor;
+    }
 
-        if (SelectedConversationHost is not { IsVisible: true })
-        {
-            return;
-        }
-
+    private void ScrollSelectedConversationIntoView(Guid? messageId, double? anchor)
+    {
+        var revision = ++_readingLayoutVersion;
         _readingScrollForMessageId = messageId;
-        Dispatcher.UIThread.Post(
-            () =>
-            {
-                if (ReadSurface?.IsVisible != true
-                    || ReadingScroll is null
-                    || SelectedConversationHost is not { IsVisible: true } host)
-                {
-                    return;
-                }
+        if (messageId is null || SelectedConversationHost is not { IsVisible: true }) return;
 
-                var point = host.TranslatePoint(new Point(0, 0), ReadingScroll);
-                if (point is { } local)
-                {
-                    ReadingScroll.Offset = ReadingScroll.Offset.WithY(
-                        Math.Max(0, ReadingScroll.Offset.Y + local.Y));
-                    return;
-                }
+        Dispatcher.UIThread.Post(() =>
+        {
+            if (revision != _readingLayoutVersion || _browse?.SelectedMessageId != messageId
+                || ReadSurface?.IsEffectivelyVisible != true || ReadingScroll is null
+                || SelectedConversationHost is not { IsVisible: true } host) return;
 
+            var point = host.TranslatePoint(default, ReadingScroll);
+            if (point is { } local)
+                ReadingScroll.Offset = ReadingScroll.Offset.WithY(
+                    Math.Max(0, ReadingScroll.Offset.Y + local.Y - (anchor ?? 0)));
+            else
                 host.BringIntoView();
-            },
-            DispatcherPriority.Loaded);
+        }, DispatcherPriority.Loaded);
     }
 
     private void BindAfterSearch() =>
@@ -4097,19 +4403,24 @@ public partial class MailShellView : UserControl
     {
         var browse = RequireBrowse();
         var compose = RequireCompose();
+        CheckBodyRequest(browse);
+        if (_source != null && _source != ImageSelection(browse)) ForgetImages();
         _suppressSelectionHandlers = true;
         try
         {
             var hasAccounts = browse.Accounts.Count > 0;
-            EmptyStatePanel.IsVisible = !hasAccounts;
-            DailyShell.IsVisible = hasAccounts;
+            var keepEditor = ComposeSurface?.IsVisible == true;
+            EmptyStatePanel.IsVisible = !hasAccounts && !keepEditor;
+            DailyShell.IsVisible = hasAccounts || keepEditor;
             ShellCommandBar.IsVisible = hasAccounts;
             ApplyUpdateBannerVisibility();
 
             var previousNav = NavTree.SelectedItem as ShellNavItem;
             var navItems = browse.BuildNavItems();
             NavTree.ItemsSource = navItems;
-            NavTree.SelectedItem = MailShellFormatting.FindSelectedNav(
+            if (browse.SavedScopeUnavailable && !keepEditor && compose.SelectedAccountId is not null)
+                compose.ClearSelection();
+            NavTree.SelectedItem = browse.SavedScopeUnavailable ? null : MailShellFormatting.FindSelectedNav(
                 navItems,
                 browse.ShowingUnifiedInbox,
                 browse.ShowingOutbox,
@@ -4117,24 +4428,30 @@ public partial class MailShellView : UserControl
                 browse.SelectedMailboxId,
                 previousNav);
 
+            var reviewed = SelectedOutboxItem();
             var rows = BuildThreadRows(browse, compose);
             ThreadsList.ItemsSource = rows;
-            ThreadsList.SelectedItem = SelectThreadRow(rows, browse);
-            ScrollSelectedThreadIntoView();
-            ResetReadingScrollIfThreadChanged(browse.SelectedThreadId);
+            var anchor = CaptureReadingPosition(browse);
             EmptyListText.IsVisible = hasAccounts && rows.Count == 0 && ComposeSurface?.IsVisible != true;
             EmptyListText.Text = EmptyListCopy(browse);
             ListHeaderText.Text = ListHeader(browse);
-            if (MessageSearchBox.Text != browse.SearchQuery)
+            BindSavedSearch(browse);
+            if (_editingSearchIn != browse.NavigationVersion || (MessageSearchBox.Text == browse.SearchQuery && !browse.NeedsListingRefresh))
+            {
+                _editingSearchIn = null;
+            }
+            if (_editingSearchIn is null && MessageSearchBox.Text != browse.SearchQuery)
             {
                 MessageSearchBox.Text = browse.SearchQuery;
             }
+            BindBatchSelection(rows, browse, reviewed?.AccountId == browse.SelectedAccountId ? reviewed?.Id : null);
+            if (!browse.BatchActive) ScrollSelectedThreadIntoView();
 
             var parsedSearch = MessageSearch.Parse(browse.SearchQuery);
             if (UnreadFilterButton is not null)
             {
                 UnreadFilterButton.IsVisible = true;
-                UnreadFilterButton.Content = browse.ShowingOutbox ? "Failed" : "Unread";
+                UnreadFilterButton.Content = browse.ShowingOutbox ? "Check" : "Unread";
                 UnreadFilterButton.FontWeight =
                     (browse.ShowingOutbox ? parsedSearch.FailedOnly : parsedSearch.UnreadOnly)
                         ? Avalonia.Media.FontWeight.SemiBold
@@ -4195,7 +4512,9 @@ public partial class MailShellView : UserControl
             SelectedConversationHost.IsVisible = split.Selected is not null;
             ConversationAfterList.ItemsSource = split.After;
             ConversationAfterList.IsVisible = split.After.Count > 0;
-            var subjectSource = MailShellFormatting.ConversationSubjectMessage(browse.Conversation)
+            var subjectSource = (browse.SearchQuery.Length > 0
+                    ? browse.Conversation.FirstOrDefault(card => card.IsSelected)?.Message : null)
+                ?? MailShellFormatting.ConversationSubjectMessage(browse.Conversation)
                 ?? browse.Messages.FirstOrDefault(message => message.Id == browse.SelectedMessageId)
                 ?? browse.Messages.FirstOrDefault();
             ThreadSubjectText.Text = subjectSource is null
@@ -4211,9 +4530,11 @@ public partial class MailShellView : UserControl
                 ThreadConversationPosition.IsVisible = position is not null;
             }
 
-            ScrollSelectedConversationIntoView();
-
-            if (browse.ShowingOutbox)
+            if (ComposeSurface?.IsVisible == true)
+            {
+                ShowComposeSurface();
+            }
+            else if (browse.ShowingOutbox)
             {
                 if (ThreadsList.SelectedItem is ThreadRow { OutboxItem: { } item })
                 {
@@ -4223,10 +4544,6 @@ public partial class MailShellView : UserControl
                 {
                     SetPaneVisible();
                 }
-            }
-            else if (ComposeSurface?.IsVisible == true)
-            {
-                ShowComposeSurface();
             }
             else if (browse.SelectedMessageId is not null || browse.SelectedThreadId is not null)
             {
@@ -4238,6 +4555,7 @@ public partial class MailShellView : UserControl
                 SetPaneVisible();
             }
 
+            ScrollSelectedConversationIntoView(browse.SelectedMessageId, anchor);
             BindAuthFailureBanner();
             AccountActionStatus.IsVisible = !string.IsNullOrEmpty(AccountActionStatus.Text);
             BindWindowTitle(browse);
@@ -4250,20 +4568,18 @@ public partial class MailShellView : UserControl
 
     private void BindMessageBody(BrowseShell browse)
     {
-        var html = browse.BodyHtml;
-        var showHtml = !browse.BodyUnavailable && !string.IsNullOrEmpty(html);
+        var html = BindRemoteImages(browse);
         var selected = browse.Conversation.FirstOrDefault(card => card.IsSelected);
         var showSelectedBody = selected is not null || browse.Conversation.Count == 0;
-        MessageHtmlView.IsVisible = showHtml;
-        BodyUnavailableText.IsVisible = browse.BodyUnavailable && showSelectedBody;
-        if (RetryBodyButton is not null)
-        {
-            RetryBodyButton.IsVisible = browse.BodyUnavailable && showSelectedBody;
-        }
+        BindBodyNotice(browse, showSelectedBody);
 
         var split = MailShellFormatting.SplitQuoted(browse.BodyUnavailable ? string.Empty : browse.BodyText);
         EnsureQuotedState(browse.SelectedMessageId);
-        var showPlain = !showHtml && !browse.BodyUnavailable && showSelectedBody;
+        var hasHtml = showSelectedBody && !browse.BodyUnavailable && !string.IsNullOrWhiteSpace(html);
+        var showHtml = hasHtml && MessageHtmlView.TryShow(HighlightedHtml(browse, html!), _quotedExpanded);
+        MessageHtmlView.IsVisible = showHtml;
+        RetryHtmlButton.IsVisible = hasHtml && MessageHtmlView.Failed;
+        var showPlain = !showHtml && !browse.BodyUnavailable && showSelectedBody && !string.IsNullOrWhiteSpace(browse.BodyText);
         MessageBodyBox.IsVisible = showPlain;
         MessageBodyBox.Text = split.Visible;
         var htmlHasQuoted = showHtml && HtmlRemoteContentPolicy.HasQuotedHtml(html);
@@ -4279,40 +4595,35 @@ public partial class MailShellView : UserControl
             QuotedBodyBox.Text = split.Quoted;
             QuotedBodyBox.IsVisible = showPlain && split.HasQuoted && _quotedExpanded;
         }
+    }
 
-        if (!showHtml)
-        {
-            return;
-        }
+    private void OnReaderChanged(object? sender, EventArgs e)
+    {
+        // The selected Message can change while the native controller is starting.
+        if (ReadSurface.IsVisible && _browse is not null)
+            BindMessageBody(_browse);
+    }
 
-        try
+    private void OnRetryHtmlClick(object? sender, RoutedEventArgs e) => MessageHtmlView.Retry();
+
+    private string HighlightedHtml(BrowseShell browse, string html)
+    {
+        var needle = BodyHighlightNeedle(browse);
+        if (!string.IsNullOrWhiteSpace(needle))
         {
-            var renderHtml = html!;
-            var needle = BodyHighlightNeedle(browse);
-            if (!string.IsNullOrWhiteSpace(needle))
+            var current = -1;
+            if (FindInMessageBar?.IsVisible == true
+                && _findHitIndex >= 0
+                && string.Equals(FindInMessageBox?.Text, needle, StringComparison.Ordinal))
             {
-                var current = -1;
-                if (FindInMessageBar?.IsVisible == true
-                    && _findHitIndex >= 0
-                    && string.Equals(FindInMessageBox?.Text, needle, StringComparison.Ordinal))
-                {
-                    current = MailShellFormatting.CurrentBodyFindOccurrence(
-                        MailShellFormatting.FindInConversation(browse.Conversation, needle),
-                        _findHitIndex);
-                }
-
-                renderHtml = HtmlText.Highlight(html, needle, current);
+                current = MailShellFormatting.CurrentBodyFindOccurrence(
+                    MailShellFormatting.FindInConversation(browse.Conversation, needle),
+                    _findHitIndex);
             }
 
-            MessageHtmlView.NavigateToString(
-                HtmlRemoteContentPolicy.WrapForOfflineRender(renderHtml, _quotedExpanded));
+            return HtmlText.Highlight(html, needle, current);
         }
-        catch
-        {
-            MessageHtmlView.IsVisible = false;
-            MessageBodyBox.IsVisible = true;
-            MessageBodyBox.Text = split.Visible.Length > 0 ? split.Visible : browse.BodyText ?? string.Empty;
-        }
+        return html;
     }
 
     private string? BodyHighlightNeedle(BrowseShell browse)
@@ -4348,7 +4659,8 @@ public partial class MailShellView : UserControl
         {
             return MailShellFormatting.SortThreadRows(
                 compose.OutboxItems
-                    .Where(item => MailShellFormatting.OutboxItemMatches(item, browse.SearchQuery))
+                    .Where(item => item.AccountId == browse.SelectedAccountId
+                        && MailShellFormatting.OutboxItemMatches(item, browse.SearchQuery))
                     .Select(item => new ThreadRow
                     {
                         Id = item.Id,
@@ -4369,7 +4681,8 @@ public partial class MailShellView : UserControl
                             MailShellFormatting.DateLabel(item.UpdatedAt),
                             0),
                         SortDate = item.UpdatedAt,
-                        IsUnread = item.State == OutboxItemState.Failed,
+                        IsUnread = item.NeedsAttention,
+                        HasAttachments = item.AttachmentCount > 0,
                     })
                     .ToList(),
                 browse.ListSort);
@@ -4382,40 +4695,51 @@ public partial class MailShellView : UserControl
                 browse.ListSort);
         }
 
+        var needle = MailShellFormatting.SearchHighlightNeedle(browse.SearchQuery);
         return MailShellFormatting.SortThreadRows(
-            browse.Threads.Select(thread => ToThreadRow(browse, thread)).ToList(),
+            browse.Threads.Select(thread => ToThreadRow(browse, thread, needle)).ToList(),
             browse.ListSort);
     }
 
-    private static ThreadRow ToThreadRow(BrowseShell browse, MessageThreadInfo thread)
+    private static ThreadRow ToThreadRow(BrowseShell browse, MessageThreadInfo thread, string? needle)
     {
         var latest = thread.Latest;
-        var role = MailboxRoleOf(browse, latest.MailboxId);
+        var match = browse.MatchingSearchMessage(thread);
+        var shown = match ?? latest;
+        var role = MailboxRoleOf(browse, shown.MailboxId);
+        var unread = false;
+        var flagged = false;
+        var attachments = false;
+        long size = 0;
+        foreach (var member in thread.Messages)
+        {
+            if (!browse.MatchesCurrentSearch(member.Id)) continue;
+            unread |= !member.IsRead;
+            flagged |= member.IsFlagged;
+            attachments |= member.HasAttachments;
+            size = Math.Max(size, member.SizeBytes);
+        }
+
         return new ThreadRow
         {
             Id = latest.Id,
             Thread = thread,
-            Sender = MailShellFormatting.ListPrimary(
-                latest.FromAddress,
-                latest.ToAddresses,
-                role),
-            FromAddress = ListPrimaryAddresses(latest.FromAddress, latest.ToAddresses, role),
+            SearchHit = match,
+            ListingVersion = browse.ListingVersion,
+            Sender = MailShellFormatting.ListPrimary(shown.FromAddress, shown.ToAddresses, role),
+            FromAddress = ListPrimaryAddresses(shown.FromAddress, shown.ToAddresses, role),
             Subject = MailShellFormatting.Subject(latest.Subject),
-            Preview = MailShellFormatting.ConversationSnippet(
-                (browse.MatchingSearchMessage(thread) ?? latest).Preview,
-                MailShellFormatting.SearchHighlightNeedle(browse.SearchQuery)),
+            Preview = MailShellFormatting.ConversationSnippet(shown.Preview, needle),
             DateLabel = MailShellFormatting.ListRightLabel(
-                browse.ListSort,
-                MailShellFormatting.DateLabel(latest.ReceivedAt),
-                thread.Messages.Max(message => message.SizeBytes)),
+                browse.ListSort, MailShellFormatting.DateLabel(latest.ReceivedAt), size),
             SortDate = latest.ReceivedAt,
             AccountBadge = browse.ShowingUnifiedInbox
-                ? browse.Accounts.FirstOrDefault(account => account.Id == latest.AccountId)?.DisplayName
+                ? browse.Accounts.FirstOrDefault(account => account.Id == shown.AccountId)?.DisplayName
                 : null,
-            IsUnread = thread.Messages.Any(message => !message.IsRead),
-            IsFlagged = thread.Messages.Any(message => message.IsFlagged),
-            HasAttachments = thread.Messages.Any(message => message.HasAttachments),
-            SizeBytes = thread.Messages.Max(message => message.SizeBytes),
+            IsUnread = unread,
+            IsFlagged = flagged,
+            HasAttachments = attachments,
+            SizeBytes = size,
             MessageCount = thread.Messages.Count,
         };
     }
@@ -4427,6 +4751,7 @@ public partial class MailShellView : UserControl
         {
             Id = message.Id,
             SearchHit = message,
+            ListingVersion = browse.ListingVersion,
             Sender = MailShellFormatting.ListPrimary(
                 message.FromAddress,
                 message.ToAddresses,
@@ -4462,20 +4787,6 @@ public partial class MailShellView : UserControl
         browse.AllMailboxes.FirstOrDefault(mailbox => mailbox.Id == mailboxId)?.Role
         ?? browse.Mailboxes.FirstOrDefault(mailbox => mailbox.Id == mailboxId)?.Role;
 
-    private void ResetReadingScrollIfThreadChanged(Guid? threadId)
-    {
-        if (threadId == _readingScrollForThreadId)
-        {
-            return;
-        }
-
-        _readingScrollForThreadId = threadId;
-        if (ReadingScroll is not null)
-        {
-            ReadingScroll.Offset = default;
-        }
-    }
-
     private static ThreadRow? SelectThreadRow(IReadOnlyList<ThreadRow> rows, BrowseShell browse)
     {
         if (browse.ShowingOutbox)
@@ -4507,7 +4818,7 @@ public partial class MailShellView : UserControl
                 var count = browse.ShowingOutbox
                     ? CountFailed()
                     : browse.Threads.Count > 0 ? browse.Threads.Count : browse.Messages.Count;
-                return MailShellFormatting.WithCount(chipTitle, count);
+                return MailShellFormatting.WithCount(browse.ShowingOutbox ? "Needs attention" : chipTitle, count);
             }
 
             var hits = browse.ShowingOutbox
@@ -4543,7 +4854,7 @@ public partial class MailShellView : UserControl
     }
 
     private int CountFailed() =>
-        _compose?.OutboxItems.Count(item => item.State == OutboxItemState.Failed) ?? 0;
+        _compose?.OutboxItems.Count(item => item.NeedsAttention) ?? 0;
 
     private static string EmptyListCopy(BrowseShell browse) =>
         MailShellFormatting.EmptyListCopy(
@@ -4579,10 +4890,10 @@ public partial class MailShellView : UserControl
             && browse.AllMailboxes.FirstOrDefault(item => item.Id == message.MailboxId)?.Role == role;
     }
 
-    private AccountInfo? CurrentAccount()
+    private AccountInfo? CurrentAccount(object? sender)
     {
         var browse = RequireBrowse();
-        if (_navMenuItem?.AccountId is { } menuAccountId)
+        if (sender is MenuItem { Tag: ShellNavItem { AccountId: { } menuAccountId } })
         {
             return browse.Accounts.FirstOrDefault(account => account.Id == menuAccountId);
         }
@@ -4606,6 +4917,7 @@ public partial class MailShellView : UserControl
     private async Task<bool> EnsureComposeAccountAsync()
     {
         var browse = RequireBrowse();
+        if (browse.SavedScopeUnavailable) return false;
         var compose = RequireCompose();
         var lastFrom = await compose.GetLastFromAsync().ConfigureAwait(true);
         var accountId = browse.SelectedAccountId
@@ -4626,17 +4938,17 @@ public partial class MailShellView : UserControl
         return true;
     }
 
-    private async Task<bool> EnsureAccountContextAsync()
+    private async Task<bool> EnsureAccountContextAsync(object? sender)
     {
         var browse = RequireBrowse();
-        if (_navMenuItem is { AccountId: { } menuAccountId })
+        if (sender is MenuItem { Tag: ShellNavItem { AccountId: { } menuAccountId } menu })
         {
             if (browse.SelectedAccountId != menuAccountId)
             {
                 await browse.SelectAccountAsync(menuAccountId).ConfigureAwait(true);
             }
 
-            if (_navMenuItem.Kind == ShellNavKind.Mailbox && _navMenuItem.MailboxId is { } mailboxId
+            if (menu.Kind == ShellNavKind.Mailbox && menu.MailboxId is { } mailboxId
                 && browse.SelectedMailboxId != mailboxId)
             {
                 await browse.SelectMailboxAsync(mailboxId).ConfigureAwait(true);
@@ -4650,7 +4962,7 @@ public partial class MailShellView : UserControl
             return true;
         }
 
-        var account = CurrentAccount();
+        var account = CurrentAccount(sender);
         if (account is null)
         {
             return false;
@@ -4658,23 +4970,6 @@ public partial class MailShellView : UserControl
 
         await browse.SelectAccountAsync(account.Id).ConfigureAwait(true);
         return true;
-    }
-
-    private async Task MaybeDiscardBlankDraftAsync()
-    {
-        var compose = RequireCompose();
-        if (compose.SelectedDraftId is not { } draftId || !IsComposeBlank())
-        {
-            if (_composeDirty && ComposeSurface?.IsVisible == true && !IsComposeBlank())
-            {
-                await SaveComposeDraftAsync().ConfigureAwait(true);
-            }
-
-            return;
-        }
-
-        await compose.DiscardDraftAsync(draftId).ConfigureAwait(true);
-        ClearComposeFields();
     }
 
     private void ApplyComposeSignature()
@@ -4727,32 +5022,10 @@ public partial class MailShellView : UserControl
         AccountActionStatus.IsVisible = !string.IsNullOrEmpty(text);
     }
 
-    private void OnMessageHtmlNavigationStarted(object? sender, WebViewNavigationStartingEventArgs e)
-    {
-        if (HtmlRemoteContentPolicy.IsAllowed(e.Request))
-        {
-            return;
-        }
-
-        e.Cancel = true;
-        OpenExternalUri(e.Request);
-    }
-
-    private void OnMessageHtmlNewWindowRequested(object? sender, WebViewNewWindowRequestedEventArgs e)
-    {
-        if (HtmlRemoteContentPolicy.IsAllowed(e.Request))
-        {
-            return;
-        }
-
-        e.Handled = true;
-        OpenExternalUri(e.Request);
-    }
-
     private async void OnCopySubjectClick(object? sender, RoutedEventArgs e)
     {
         var subject = ThreadsList.SelectedItem is ThreadRow { IsGroupHeader: false } row
-            ? row.Subject
+            ? row.DisplaySubject
             : ThreadSubjectText?.Text;
         await CopyTextAsync(subject).ConfigureAwait(true);
     }
@@ -5102,15 +5375,16 @@ public partial class MailShellView : UserControl
 
     private async Task OpenMailtoComposeAsync(MailtoCompose mailto)
     {
-        await MaybeDiscardBlankDraftAsync().ConfigureAwait(true);
+        using var change = await LeaveComposerAsync().ConfigureAwait(true);
         if (!await EnsureComposeAccountAsync().ConfigureAwait(true))
         {
-            SetStatus("Add an Account before composing.");
+            SetStatus(RequireBrowse().SavedScopeUnavailable
+                ? "Choose a mailbox before composing." : "Add an Account before composing.");
             return;
         }
 
-        RequireCompose().StartNewDraft();
         await RequireCompose().LoadRecentAddressesAsync().ConfigureAwait(true);
+        RequireCompose().StartNewDraft();
         ClearComposeFields();
         ComposeToBox.Text = mailto.To;
         ComposeCcBox.Text = mailto.Cc;
@@ -5122,6 +5396,7 @@ public partial class MailShellView : UserControl
         _composeDirty = !IsComposeBlank();
         ShowComposeSurface();
         BindLists();
+        change.Dispose();
         FocusComposeAfterStart();
     }
 
@@ -5151,7 +5426,8 @@ public partial class MailShellView : UserControl
         };
         try
         {
-            return await AvaloniaOverlayDialog.ShowAsync(this, content, tcs.Task).ConfigureAwait(true);
+            return await AvaloniaOverlayDialog.ShowAsync(this, content, tcs.Task, cancel,
+                () => tcs.TrySetResult(false)).ConfigureAwait(true);
         }
         catch (InvalidOperationException)
         {

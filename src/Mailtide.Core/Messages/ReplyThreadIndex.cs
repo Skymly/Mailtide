@@ -7,7 +7,8 @@ namespace Mailtide.Core;
 /// </summary>
 internal static class ReplyThreadIndex
 {
-    public static IReadOnlyList<MessageThreadInfo> Group(IReadOnlyList<MessageHeader> records)
+    public static IReadOnlyList<MessageThreadInfo> Group(IReadOnlyList<MessageHeader> records,
+        CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(records);
 
@@ -45,6 +46,7 @@ internal static class ReplyThreadIndex
 
         for (var i = 0; i < records.Count; i++)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             parent[i] = i;
             var record = records[i];
             Link(i, record.InternetMessageId);
@@ -58,6 +60,7 @@ internal static class ReplyThreadIndex
             .GroupBy(Find, index => records[index])
             .Select(group =>
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 if (group.Count() == 1)
                 {
                     var single = group.First().ToInfo();
@@ -66,12 +69,14 @@ internal static class ReplyThreadIndex
                 var ordered = group
                     .Select(record => record.ToInfo())
                     .OrderByDescending(message => message.ReceivedAt)
-                    .ThenBy(message => message.Subject)
+                    .ThenBy(message => message.Subject, StringComparer.OrdinalIgnoreCase)
+                    .ThenBy(message => message.Id)
                     .ToList();
                 return new MessageThreadInfo(ordered[0], ordered);
             })
             .OrderByDescending(thread => thread.Latest.ReceivedAt)
-            .ThenBy(thread => thread.Latest.Subject)
+            .ThenBy(thread => thread.Latest.Subject, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(thread => thread.Latest.Id)
             .ToList();
     }
 

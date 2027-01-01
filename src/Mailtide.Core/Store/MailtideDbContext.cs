@@ -13,6 +13,10 @@ internal sealed class MailtideDbContext : DbContext
 
     public DbSet<MailboxRecord> Mailboxes => Set<MailboxRecord>();
 
+    public DbSet<TransferReview> TransferReviews => Set<TransferReview>();
+
+    public DbSet<PendingFlag> PendingFlags => Set<PendingFlag>();
+
     public DbSet<MessageRecord> Messages => Set<MessageRecord>();
 
     public DbSet<AttachmentRecord> Attachments => Set<AttachmentRecord>();
@@ -29,6 +33,17 @@ internal sealed class MailtideDbContext : DbContext
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
+        MessageSearchIndex.MapFunctions(modelBuilder);
+
+        var review = modelBuilder.Entity<TransferReview>();
+        review.HasKey(r => r.MessageId);
+        review.HasIndex(r => r.AccountId);
+
+        var pending = modelBuilder.Entity<PendingFlag>();
+        pending.HasKey(p => p.Id);
+        pending.HasIndex(nameof(PendingFlag.MessageId), nameof(PendingFlag.Star)).IsUnique();
+        pending.HasIndex(nameof(PendingFlag.AccountId), nameof(PendingFlag.MailboxId));
+
         var account = modelBuilder.Entity<AccountRecord>();
         account.ToTable("Accounts");
         account.HasKey(a => a.Id);
@@ -46,7 +61,7 @@ internal sealed class MailtideDbContext : DbContext
         mailbox.Property(m => m.Name).IsRequired();
         mailbox.Property(m => m.Path).IsRequired();
         mailbox.Property(m => m.Role).HasConversion<string>();
-        mailbox.HasIndex(m => new { m.AccountId, m.Path }).IsUnique();
+        mailbox.HasIndex(nameof(MailboxRecord.AccountId), nameof(MailboxRecord.Path)).IsUnique();
         mailbox.HasIndex(m => m.Role);
 
         var message = modelBuilder.Entity<MessageRecord>();
@@ -56,13 +71,14 @@ internal sealed class MailtideDbContext : DbContext
         message.Property(m => m.Subject).IsRequired();
         message.Property(m => m.FromAddress).IsRequired();
         message.Property(m => m.BodyText).IsRequired();
+        message.Property(m => m.BodyFetched).HasDefaultValue(false);
         message.Property(m => m.PreviewText).HasDefaultValue(string.Empty);
         message.Property(m => m.ToAddresses).IsRequired();
         message.Property(m => m.CcAddresses).IsRequired();
         message.Property(m => m.BccAddresses).IsRequired();
         message.Property(m => m.ReplyToAddresses).IsRequired();
-        message.HasIndex(m => new { m.AccountId, m.MailboxId, m.RemoteId }).IsUnique();
-        message.HasIndex(m => new { m.AccountId, m.MailboxId, m.IsRead });
+        message.HasIndex(nameof(MessageRecord.AccountId), nameof(MessageRecord.MailboxId), nameof(MessageRecord.RemoteId)).IsUnique();
+        message.HasIndex(nameof(MessageRecord.AccountId), nameof(MessageRecord.MailboxId), nameof(MessageRecord.IsRead));
         message.HasIndex(m => m.MailboxId);
 
         var attachment = modelBuilder.Entity<AttachmentRecord>();
@@ -71,7 +87,7 @@ internal sealed class MailtideDbContext : DbContext
         attachment.Property(a => a.FileName).IsRequired();
         attachment.Property(a => a.ContentType).IsRequired();
         attachment.Property(a => a.BlobRelativePath).IsRequired();
-        attachment.HasIndex(a => new { a.AccountId, a.MessageId });
+        attachment.HasIndex(nameof(AttachmentRecord.AccountId), nameof(AttachmentRecord.MessageId));
         attachment.HasIndex(a => a.MessageId);
 
         var draft = modelBuilder.Entity<DraftRecord>();
@@ -90,7 +106,7 @@ internal sealed class MailtideDbContext : DbContext
         draftAttachment.Property(a => a.FileName).IsRequired();
         draftAttachment.Property(a => a.ContentType).IsRequired();
         draftAttachment.Property(a => a.BlobRelativePath).IsRequired();
-        draftAttachment.HasIndex(a => new { a.AccountId, a.DraftId });
+        draftAttachment.HasIndex(nameof(DraftAttachmentRecord.AccountId), nameof(DraftAttachmentRecord.DraftId));
 
         var outbox = modelBuilder.Entity<OutboxItemRecord>();
         outbox.ToTable("OutboxItems");
@@ -110,7 +126,7 @@ internal sealed class MailtideDbContext : DbContext
         outboxAttachment.Property(a => a.FileName).IsRequired();
         outboxAttachment.Property(a => a.ContentType).IsRequired();
         outboxAttachment.Property(a => a.BlobRelativePath).IsRequired();
-        outboxAttachment.HasIndex(a => new { a.AccountId, a.OutboxItemId });
+        outboxAttachment.HasIndex(nameof(OutboxAttachmentRecord.AccountId), nameof(OutboxAttachmentRecord.OutboxItemId));
 
         var preference = modelBuilder.Entity<PreferenceRecord>();
         preference.ToTable("Preferences");

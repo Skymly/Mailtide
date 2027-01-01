@@ -8,6 +8,39 @@ namespace Mailtide.Core.Tests;
 public sealed class ForwardDraftTests
 {
     [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task Missing_original_never_produces_a_partial_forward(bool omitted)
+    {
+        using var f = new CoreAppFixture();
+        f.Imap.SeedMailboxes(new RemoteMailbox("INBOX", "INBOX", MailboxRole.Inbox));
+        f.Imap.SeedMessages("INBOX", new RemoteMessage("1", "Original", "sender@example.com",
+            DateTimeOffset.UnixEpoch, true, "Body")
+        {
+            Attachments =
+            [
+                new RemoteAttachment("intact.bin", "application/octet-stream", [7]),
+                new RemoteAttachment("lost.bin", "application/octet-stream", [8]) { ContentOmitted = omitted },
+            ],
+        });
+        await using var app = await f.OpenAppAsync();
+        var id = (await app.AddManualAccountAsync(ValidDraft())).Id;
+        await app.SyncNowAsync(id);
+        var message = (await app.ListUnifiedInboxAsync()).Single();
+        var attachment = (await app.ListAttachmentsAsync(id, message.Id)).Single(a => a.FileName == "lost.bin");
+        var folder = Path.Combine(f.AppDataDirectory, "accounts", id.ToString(), "blobs");
+        if (!omitted)
+            File.Delete(Path.Combine(folder, attachment.Id.ToString()));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => app.StartForwardAsAttachmentAsync(id, message.Id));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => app.StartForwardAsync(id, message.Id));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => app.StartEditAsNewAsync(id, message.Id));
+        Assert.IsEmpty(await app.ListDraftsAsync(id));
+        Assert.HasCount(1, Directory.GetFiles(folder));
+        await app.SendNowAsync(id);
+        Assert.IsEmpty(f.Smtp.Submitted);
+    }
+
+    [TestMethod]
     public async Task StartForward_creates_local_Draft_with_empty_To_and_forwarded_body()
     {
         using var fixture = new CoreAppFixture();

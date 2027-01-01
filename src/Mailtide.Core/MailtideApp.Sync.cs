@@ -6,12 +6,23 @@ namespace Mailtide.Core;
 
 public sealed partial class MailtideApp
 {
-    public async Task SyncNowAsync(Guid accountId, CancellationToken cancellationToken = default)
+    public Task SyncNowAsync(Guid accountId, CancellationToken cancellationToken = default) =>
+        SyncAccountAsync(accountId, manual: true, cancellationToken);
+
+    private async Task SyncAccountAsync(Guid accountId, bool manual, CancellationToken cancellationToken)
     {
         var workGate = AccountWorkGate(accountId);
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(_shutdown.Token, cancellationToken);
+        cancellationToken = lifetime.Token;
         await workGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            using var lease = TryAcquireAccountLease(accountId, "sync");
+            if (lease is null)
+            {
+                SetStatus(accountId, AccountStatus.Error("This Account is busy in another window. Sync again later."));
+                return;
+            }
             var prepared = await TryPrepareImapAsync(
                     accountId,
                     reportStatus: true,
@@ -32,11 +43,19 @@ public sealed partial class MailtideApp
                 await UsingImapClientAsync(
                         prepared.Value.Endpoint,
                         prepared.Value.ProtocolSecret,
-                        client => ApplyRemoteSnapshotAsync(accountId, client, cancellationToken),
+                        async client =>
+                        {
+                            await ApplyRemoteSnapshotAsync(accountId, client, cancellationToken).ConfigureAwait(false);
+                            await DrainFlagsAsync(client, accountId, null, manual, cancellationToken).ConfigureAwait(false);
+                        },
                         cancellationToken)
                     .ConfigureAwait(false);
             }
-            catch (OperationCanceledException)
+            catch (RemoteSnapshotSync.AccountRemovedException)
+            {
+                ClearAccountStatus(accountId);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
                 await ClearTrackerAsync(CancellationToken.None).ConfigureAwait(false);
                 SetStatus(accountId, AccountStatus.Idle());
@@ -45,7 +64,13 @@ public sealed partial class MailtideApp
             catch (Exception ex)
             {
                 await ClearTrackerAsync(CancellationToken.None).ConfigureAwait(false);
-                SetStatus(accountId, MapSyncError(ex));
+                // Retirement can interrupt authentication before the first
+                // snapshot write. Do not recreate a removed Account's status.
+                if (ex is OperationCanceledException
+                    && await ReadAccountSnapshotAsync(accountId, CancellationToken.None).ConfigureAwait(false) is null)
+                    ClearAccountStatus(accountId);
+                else
+                    SetStatus(accountId, MapSyncError(ex));
             }
         }
         finally
@@ -74,61 +99,29 @@ public sealed partial class MailtideApp
         await UsingImapClientAsync(
                 prepared.Value.Endpoint,
                 prepared.Value.ProtocolSecret,
-                client => client.WaitForMailboxChangeAsync(mailboxPath, cancellationToken),
+                (client, lifetime) => client.WaitForMailboxChangeAsync(mailboxPath, lifetime),
                 cancellationToken,
                 ImapSessionPool.Kind.Idle)
             .ConfigureAwait(false);
     }
 
-    private async Task ApplyRemoteSnapshotAsync(
-        Guid accountId,
-        IImapClient client,
-        CancellationToken cancellationToken)
+    public event EventHandler<MailboxProgress>? SyncProgress;
+
+    private async Task ApplyRemoteSnapshotAsync(Guid accountId, IImapClient client, CancellationToken cancellationToken)
     {
-        IReadOnlyDictionary<string, KnownRemoteMailbox> known;
+        await _snapshotSync.RunAsync(accountId, client, RaiseInboxArrivals,
+            progress => SyncProgress?.Invoke(this, progress), cancellationToken).ConfigureAwait(false);
+        // Only a complete account snapshot has reconciled both sides of a
+        // transfer. The Account lease excludes transfers from other windows.
         await _dbGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            known = await _snapshotSync.LoadKnownAsync(accountId, cancellationToken)
-                .ConfigureAwait(false);
+            await _db.TransferReviews.Where(r => r.AccountId == accountId)
+                .ExecuteDeleteAsync(cancellationToken).ConfigureAwait(false);
         }
-        finally
-        {
-            _dbGate.Release();
-        }
-
-        var snapshot = await RemoteSnapshotSync.FetchAsync(client, known, cancellationToken)
-            .ConfigureAwait(false);
-
-        IReadOnlyList<InboxArrival> arrivals = [];
-        await _dbGate.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
-        {
-            // Account may have been removed while IMAP ran outside _dbGate.
-            var stillPresent = await _db.Accounts
-                .AsNoTracking()
-                .AnyAsync(a => a.Id == accountId, cancellationToken)
-                .ConfigureAwait(false);
-
-            if (!stillPresent)
-            {
-                lock (_statusGate)
-                {
-                    _accountStatuses.Remove(accountId);
-                }
-
-                return;
-            }
-
-            arrivals = await _snapshotSync.PersistAsync(accountId, snapshot, cancellationToken)
-                .ConfigureAwait(false);
-            SetStatus(accountId, AccountStatus.Idle());
-        }
-        finally
-        {
-            _dbGate.Release();
-        }
-
-        RaiseInboxArrivals(arrivals);
+        finally { _dbGate.Release(); }
+        SetStatus(accountId, AccountStatus.Idle());
     }
 }
+
+public sealed record MailboxProgress(Guid AccountId, Guid MailboxId, int Processed, bool Complete);

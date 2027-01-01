@@ -1,3 +1,5 @@
+using Mailtide.Core;
+
 namespace Mailtide.UI;
 
 /// <summary>
@@ -7,28 +9,16 @@ public static class AttachmentTempFileNames
 {
     public static string BuildUniqueFileName(string fileName, string contentType)
     {
-        var leaf = Path.GetFileName(fileName.Replace('\\', '/'));
-        foreach (var c in Path.GetInvalidFileNameChars())
-        {
-            leaf = leaf.Replace(c, '_');
-        }
-
-        leaf = leaf.Trim();
-        if (string.IsNullOrWhiteSpace(leaf) || leaf is "." or "..")
-        {
-            leaf = "attachment" + ExtensionFor(contentType, originalName: fileName);
-        }
-        else if (string.IsNullOrEmpty(Path.GetExtension(leaf)))
-        {
-            leaf += ExtensionFor(contentType, originalName: fileName);
-        }
+        var leaf = DownloadName.Attachment(fileName);
+        if (string.IsNullOrEmpty(Path.GetExtension(leaf)))
+            leaf += ExtensionFor(contentType);
 
         return $"{Guid.NewGuid():N}-{leaf}";
     }
 
     public static bool IsUnsafeToOpen(string fileName)
     {
-        var leaf = Path.GetFileName(fileName.Replace('\\', '/'));
+        var leaf = DownloadName.Attachment(fileName);
         var extension = Path.GetExtension(leaf);
         return extension.Length > 0 && BlockedExtensions.Contains(extension);
     }
@@ -39,17 +29,12 @@ public static class AttachmentTempFileNames
         ".cpl", ".exe", ".gadget", ".hta", ".inf", ".jar", ".js", ".jse",
         ".lnk", ".msc", ".msi", ".msp", ".pif", ".ps1", ".psd1", ".psm1",
         ".reg", ".scf", ".scr", ".sh", ".vb", ".vbe", ".vbs", ".ws",
-        ".wsc", ".wsf", ".wsh",
+        ".wsc", ".wsf", ".wsh", ".url", ".desktop", ".webloc", ".library-ms",
+        ".search-ms", ".website", ".appref-ms", ".vhd", ".vhdx", ".xll", ".chm",
     };
 
-    private static string ExtensionFor(string contentType, string originalName)
+    private static string ExtensionFor(string contentType)
     {
-        var fromName = Path.GetExtension(Path.GetFileName(originalName.Replace('\\', '/')));
-        if (!string.IsNullOrEmpty(fromName) && fromName.Length <= 16)
-        {
-            return fromName;
-        }
-
         return contentType.Trim().ToLowerInvariant() switch
         {
             "application/pdf" => ".pdf",
