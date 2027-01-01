@@ -25,13 +25,14 @@ internal sealed class OutboxStateMachine(MailtideDbContext db)
         db.OutboxItems.Where(o => o.AccountId == item.AccountId && o.Id == item.Id
             && o.State == item.State && o.AttemptsJson == item.AttemptsJson);
 
-    public async Task<bool> TransitionAsync(
-        OutboxItemRecord item,
-        OutboxAttemptKind attempt,
-        string? error = null,
-        CancellationToken token = default)
-    {
-        var state = (item.State, attempt) switch
+    public const string HistoryError =
+        "Delivery history is inconsistent. Sending and cleanup are paused. Check delivery and restore the local store.";
+
+    public static bool HasValidHistory(OutboxItemRecord item) =>
+        OutboxAttemptLog.Read(item.AttemptsJson, item.State) is not null;
+
+    internal static OutboxItemState? Next(OutboxItemState current, OutboxAttemptKind attempt) =>
+        (current, attempt) switch
         {
             (OutboxItemState.Queued, OutboxAttemptKind.Attempted) => OutboxItemState.Sending,
             (OutboxItemState.Queued or OutboxItemState.Sending, OutboxAttemptKind.Failed) => OutboxItemState.Failed,
@@ -40,11 +41,21 @@ internal sealed class OutboxStateMachine(MailtideDbContext db)
             (OutboxItemState.Failed or OutboxItemState.Sending, OutboxAttemptKind.Requeued) => OutboxItemState.Queued,
             (OutboxItemState.Unconfirmed, OutboxAttemptKind.ConfirmedByUser) => OutboxItemState.Accepted,
             (OutboxItemState.Unconfirmed, OutboxAttemptKind.RequeuedByUser) => OutboxItemState.Queued,
-            _ => throw new InvalidOperationException("The Outbox item changed. Refresh and check its current state."),
+            _ => null,
         };
 
+    public async Task<bool> TransitionAsync(
+        OutboxItemRecord item,
+        OutboxAttemptKind attempt,
+        string? error = null,
+        CancellationToken token = default)
+    {
+        var state = Next(item.State, attempt)
+            ?? throw new InvalidOperationException("The Outbox item changed. Refresh and check its current state.");
+        var prior = OutboxAttemptLog.Read(item.AttemptsJson, item.State)
+            ?? throw new InvalidOperationException(HistoryError);
         var now = DateTimeOffset.UtcNow;
-        var history = OutboxAttemptLog.Append(item.AttemptsJson, new OutboxAttemptInfo(now, attempt, error));
+        var history = OutboxAttemptLog.Encode([..prior, new(now, attempt, error)]);
         var changed = await Match(item).ExecuteUpdateAsync(setters => setters
             .SetProperty(o => o.State, state)
             .SetProperty(o => o.ErrorMessage, error)
@@ -88,25 +99,28 @@ internal sealed class OutboxStateMachine(MailtideDbContext db)
         return true;
     }
 
-    public async Task<bool> RemoveAsync(OutboxItemRecord item, CancellationToken token)
+    public Task<bool> RemoveInTransactionAsync(OutboxItemRecord item, int attachmentRows, CancellationToken token)
     {
         if (item.State == OutboxItemState.Sending)
             throw new InvalidOperationException("Sending is in progress. Check the result before discarding.");
-
-        await using var transaction = await db.Database.BeginTransactionAsync(token).ConfigureAwait(false);
-        if (!await DeleteRowsAsync(item, token).ConfigureAwait(false))
-            return false;
-        await transaction.CommitAsync(token).ConfigureAwait(false);
-        return true;
+        if (db.Database.CurrentTransaction is null)
+            throw new InvalidOperationException("Removing an Outbox item requires the attachment transaction.");
+        return DeleteRowsAsync(item, attachmentRows, token);
     }
 
-    private async Task<bool> DeleteRowsAsync(OutboxItemRecord item, CancellationToken token)
+    private async Task<bool> DeleteRowsAsync(OutboxItemRecord item, int attachmentRows, CancellationToken token)
     {
+        if (!HasValidHistory(item))
+            throw new InvalidOperationException(HistoryError);
         if (await Match(item).ExecuteDeleteAsync(token).ConfigureAwait(false) == 0)
             return false;
-        await db.OutboxAttachments
+        int removed = await db.OutboxAttachments
             .Where(a => a.AccountId == item.AccountId && a.OutboxItemId == item.Id)
             .ExecuteDeleteAsync(token).ConfigureAwait(false);
+        // Compare the actual rows loaded inside this same transaction.
+        // A skipped DELETE must not orphan a file or create a second owner.
+        if (removed != attachmentRows)
+            throw new InvalidDataException("Could not remove all Outbox attachment records.");
         return true;
     }
 
@@ -119,7 +133,7 @@ internal sealed class OutboxStateMachine(MailtideDbContext db)
         var attachments = await AttachmentsAsync(item, token).ConfigureAwait(false);
         if (attachments.Count != item.AttachmentCount)
             throw new InvalidOperationException("Attachment records are incomplete. Restore the local store first.");
-        if (!await DeleteRowsAsync(item, token).ConfigureAwait(false))
+        if (!await DeleteRowsAsync(item, attachments.Count, token).ConfigureAwait(false))
             throw new InvalidOperationException("Outbox item changed. Refresh before editing.");
 
         var draftId = Guid.NewGuid();
@@ -147,6 +161,7 @@ internal sealed class OutboxStateMachine(MailtideDbContext db)
                 FileName = a.FileName,
                 ContentType = a.ContentType,
                 BlobRelativePath = a.BlobRelativePath,
+                ContentId = a.ContentId,
                 ContentSha256 = a.ContentSha256,
             });
         }

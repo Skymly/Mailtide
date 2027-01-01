@@ -79,6 +79,13 @@ internal sealed class MailKitSmtpClient : ISmtpClient
                 mime.Bcc.Add(MailboxAddress.Parse(bcc));
             }
 
+            // Domain names can be encoded with IDNA. The local part of an
+            // address cannot be downgraded when the server omits SMTPUTF8.
+            if (!client.Capabilities.HasFlag(SmtpCapabilities.UTF8)
+                && mime.From.Mailboxes.Concat(mime.To.Mailboxes).Concat(mime.Cc.Mailboxes).Concat(mime.Bcc.Mailboxes)
+                    .Any(address => !System.Text.Ascii.IsValid(address.LocalPart)))
+                throw new SmtpProtocolException { RequiresSmtpUtf8 = true };
+
             if (!string.IsNullOrWhiteSpace(message.InReplyTo))
             {
                 mime.InReplyTo = message.InReplyTo;
@@ -90,30 +97,13 @@ internal sealed class MailKitSmtpClient : ISmtpClient
             }
 
             mime.Subject = message.Subject;
-            if (message.Attachments.Count == 0 && string.IsNullOrEmpty(message.BodyHtml))
-            {
-                mime.Body = new TextPart("plain")
-                {
-                    Text = message.BodyText,
-                };
-            }
-            else
-            {
-                var builder = new BodyBuilder
-                {
-                    TextBody = message.BodyText,
-                    HtmlBody = string.IsNullOrEmpty(message.BodyHtml) ? null : message.BodyHtml,
-                };
-                foreach (var attachment in message.Attachments)
-                {
-                    var type = ContentType.Parse(attachment.ContentType);
-                    builder.Attachments.Add(attachment.FileName, attachment.Content, type);
-                }
-
-                mime.Body = builder.ToMessageBody();
-            }
+            mime.Body = MessageRfc822.CreateBody(message.BodyText, message.BodyHtml, message.Attachments);
 
             await client.SendAsync(mime, cancellationToken).ConfigureAwait(false);
+        }
+        catch (SmtpProtocolException)
+        {
+            throw;
         }
         catch (AuthenticationException ex)
         {

@@ -56,4 +56,7 @@ public sealed record OutboundMessage(
 public sealed record OutboundAttachment(
     string FileName,
     string ContentType,
-    byte[] Content);
+    byte[] Content)
+{
+    public string? ContentId { get; init; }
+}

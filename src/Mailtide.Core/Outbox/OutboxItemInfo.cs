@@ -45,7 +45,9 @@ public sealed record OutboxItemInfo(
 
     public int AttachmentCount { get; init; }
 
-    public bool NeedsAttention => State is OutboxItemState.Failed or OutboxItemState.Unconfirmed;
+    public bool HistoryDamaged { get; init; }
+
+    public bool NeedsAttention => HistoryDamaged || State is OutboxItemState.Failed or OutboxItemState.Unconfirmed;
 
     public string BodyText { get; init; } = string.Empty;
 

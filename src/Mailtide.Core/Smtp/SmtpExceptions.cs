@@ -26,6 +26,8 @@ public sealed class SmtpAuthenticationException : Exception
 /// </summary>
 public sealed class SmtpProtocolException : Exception
 {
+    internal bool RequiresSmtpUtf8 { get; init; }
+
     public SmtpProtocolException()
         : base("SMTP protocol failure.")
     {

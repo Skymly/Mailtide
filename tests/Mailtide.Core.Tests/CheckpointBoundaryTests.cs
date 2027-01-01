@@ -91,6 +91,53 @@ public sealed class CheckpointBoundaryTests
         }
     }
 
+    private sealed class BeforeAttachments : DbCommandInterceptor
+    {
+        public Func<Task>? Between { get; set; }
+
+        public override async ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(DbCommand command,
+            CommandEventData eventData, InterceptionResult<DbDataReader> result, CancellationToken cancellationToken = default)
+        {
+            if (Between is { } hook && command.CommandText.Contains("FROM \"Attachments\""))
+            {
+                Between = null;
+                await hook();
+            }
+            return result;
+        }
+    }
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task Removing_an_origin_between_reads_cannot_silently_drop_its_attachments(bool export)
+    {
+        var box = new SyntheticMailbox(0, "a");
+        using var f = new CoreAppFixture();
+        f.Imap.SeedMailboxes(box.Mailbox);
+        f.Imap.SeedMessages(SyntheticMailbox.Inbox, box.Messages(2).Last());
+        var cut = new BeforeAttachments();
+        await using var first = await f.OpenAppAsync(cut);
+        var id = (await first.AddManualAccountAsync(box.Login)).Id;
+        await first.SyncNowAsync(id);
+        var message = (await first.ListUnifiedInboxAsync()).Single().Id;
+        Assert.HasCount(1, await first.ListAttachmentsAsync(id, message));
+        await using var second = await f.OpenAppAsync();
+        cut.Between = async () =>
+        {
+            f.Imap.SeedMessages(SyntheticMailbox.Inbox);
+            await second.SyncNowAsync(id);
+            Assert.AreEqual(AccountSyncState.Idle, second.GetAccountStatus(id).State);
+            Assert.IsEmpty(await second.ListUnifiedInboxAsync());
+        };
+        using var bytes = new MemoryStream();
+        await Assert.ThrowsAsync<InvalidOperationException>(() => export
+            ? first.WriteMessageRfc822Async(id, message, bytes) : first.StartForwardAsync(id, message));
+        Assert.IsNull(cut.Between);
+        Assert.AreEqual(0L, bytes.Length);
+        Assert.IsEmpty(await second.ListDraftsAsync(id));
+    }
+
     [TestMethod]
     public async Task Removal_before_the_role_reply_must_not_start_a_new_expunge()
     {

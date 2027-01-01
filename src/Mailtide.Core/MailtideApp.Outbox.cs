@@ -3,6 +3,7 @@ using System.Security.Cryptography;
 using Mailtide.Core.Outbox;
 using Mailtide.Core.Smtp;
 using Mailtide.Core.Store;
+using Mailtide.Core.Sync;
 using Microsoft.EntityFrameworkCore;
 
 namespace Mailtide.Core;
@@ -20,7 +21,7 @@ public sealed partial class MailtideApp
             using var lease = TryAcquireSmtpLease(accountId);
             if (lease is not null)
             {
-                await RecoverInterruptedAsync(rows).ConfigureAwait(false);
+                await RecoverInterruptedAsync(rows.Where(OutboxStateMachine.HasValidHistory)).ConfigureAwait(false);
                 rows = await LoadOutboxAsync(accountId, cancellationToken).ConfigureAwait(false);
             }
         }
@@ -52,6 +53,7 @@ public sealed partial class MailtideApp
             var account = await WithOutboxStoreAsync(() => RequireAccountAsync(accountId, cancellationToken), cancellationToken)
                 .ConfigureAwait(false);
             var items = await LoadOutboxAsync(accountId, cancellationToken).ConfigureAwait(false);
+            items.RemoveAll(item => !OutboxStateMachine.HasValidHistory(item));
             if (items.Count == 0)
                 return;
 
@@ -189,7 +191,10 @@ public sealed partial class MailtideApp
             if (attachment.ContentSha256 is { } expected && expected != digest)
                 throw new InvalidDataException("Attachment checksum does not match.");
             attachment.ContentSha256 = digest;
-            parts.Add(new OutboundAttachment(attachment.FileName, attachment.ContentType, bytes));
+            parts.Add(new OutboundAttachment(attachment.FileName, attachment.ContentType, bytes)
+            {
+                ContentId = attachment.ContentId,
+            });
         }
 
         return new OutboundMessage(sender, PackedStringList.Decode(item.ToAddresses), item.Subject, item.BodyText)
@@ -210,13 +215,7 @@ public sealed partial class MailtideApp
     {
         try
         {
-            var attachments = await WithOutboxStoreAsync(() => _outbox.AttachmentsAsync(item, CancellationToken.None))
-                .ConfigureAwait(false);
-            // Delete files first. If killed, the Accepted row and file references
-            // survive for an idempotent cleanup on the next sync, even offline.
-            foreach (var attachment in attachments)
-                DeleteBlobIfPresent(OutboxBlobPath(attachment));
-            await WithOutboxStoreAsync(() => _outbox.RemoveAsync(item, CancellationToken.None)).ConfigureAwait(false);
+            await RemoveOutboxAndFilesAsync(item, CancellationToken.None).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or DbException or InvalidDataException)
         {
@@ -224,44 +223,74 @@ public sealed partial class MailtideApp
         }
     }
 
-    private static void DeleteBlobIfPresent(string path)
+    private async Task<bool> RemoveOutboxAndFilesAsync(OutboxItemRecord item, CancellationToken ct)
     {
-        try
+        // A rollback must leave Accepted bytes readable. Persist retirement
+        // candidates before commit, then release only unreferenced files.
+        bool removed = false;
+        var journal = new SyncBlobJournal(_appDataDirectory, item.AccountId);
+        await journal.CommitAsync(_db, _dbGate, async files =>
         {
-            File.Delete(path);
-        }
-        catch (DirectoryNotFoundException)
-        {
-            // Already removed.
-        }
+            var attachments = await _outbox.AttachmentsAsync(item, ct).ConfigureAwait(false);
+            removed = await _outbox.RemoveInTransactionAsync(item, attachments.Count, ct).ConfigureAwait(false);
+            if (removed) files.Retire(attachments.Select(a => a.BlobRelativePath));
+        }, ct).ConfigureAwait(false);
+        return removed;
     }
 
-    public async Task RetryOutboxItemAsync(Guid accountId, Guid outboxItemId, CancellationToken cancellationToken = default)
+    public Task RetryOutboxItemAsync(Guid accountId, Guid outboxItemId, CancellationToken cancellationToken = default) =>
+        RetryOutboxItemAsync(accountId, outboxItemId, null, cancellationToken);
+
+    public Task RetryOutboxItemAsync(OutboxItemInfo inspected, CancellationToken cancellationToken = default) =>
+        RetryOutboxItemAsync(inspected.AccountId, inspected.Id, inspected, cancellationToken);
+
+    private async Task RetryOutboxItemAsync(Guid accountId, Guid id, OutboxItemInfo? inspected, CancellationToken ct)
     {
-        var item = await RequireOutboxItemAsync(accountId, outboxItemId, cancellationToken).ConfigureAwait(false);
-        if (item.State != OutboxItemState.Failed
-            || !await RecordAttemptAsync(item, OutboxAttemptKind.Requeued, token: cancellationToken).ConfigureAwait(false))
-            throw new InvalidOperationException("Only failed Messages can be retried. Check the current state.");
+        var item = await RequireOutboxItemAsync(accountId, id, ct).ConfigureAwait(false);
+        if (item.State != OutboxItemState.Failed || inspected is not null && !IsCurrentAttempt(item, inspected)
+            || !await RecordAttemptAsync(item, OutboxAttemptKind.Requeued, token: ct).ConfigureAwait(false))
+            throw new InvalidOperationException("Only a current failed attempt can be retried. Refresh the Outbox.");
     }
 
-    public async Task<int> RetryFailedOutboxAsync(Guid accountId, CancellationToken cancellationToken = default)
+    public Task<int> RetryFailedOutboxAsync(Guid accountId, CancellationToken cancellationToken = default) =>
+        RetryFailuresAsync(accountId, null, cancellationToken);
+
+    public Task<int> RetryInspectedFailuresAsync(Guid accountId, IReadOnlyList<OutboxItemInfo> inspected,
+        CancellationToken cancellationToken = default)
     {
-        var items = await LoadOutboxAsync(accountId, cancellationToken).ConfigureAwait(false);
-        var count = 0;
-        foreach (var item in items.Where(o => o.State == OutboxItemState.Failed))
+        ArgumentNullException.ThrowIfNull(inspected);
+        var eligible = inspected.Where(o => o.AccountId == accountId && o.State == OutboxItemState.Failed)
+            .DistinctBy(o => o.Id).ToDictionary(o => o.Id);
+        return RetryFailuresAsync(accountId, eligible, cancellationToken);
+    }
+
+    private async Task<int> RetryFailuresAsync(Guid accountId,
+        Dictionary<Guid, OutboxItemInfo>? inspected, CancellationToken ct)
+    {
+        var items = await LoadOutboxAsync(accountId, ct).ConfigureAwait(false);
+        int count = 0;
+        foreach (var item in items.Where(o => o.State == OutboxItemState.Failed && OutboxStateMachine.HasValidHistory(o)))
         {
-            if (await RecordAttemptAsync(item, OutboxAttemptKind.Requeued, token: cancellationToken).ConfigureAwait(false))
-                count++;
+            if (inspected is not null && (!inspected.TryGetValue(item.Id, out var row) || !IsCurrentAttempt(item, row)))
+                continue;
+            if (await RecordAttemptAsync(item, OutboxAttemptKind.Requeued, token: ct).ConfigureAwait(false)) count++;
         }
         return count;
     }
 
-    public async Task<Guid> EditFailedOutboxItemAsync(
-        Guid accountId, Guid outboxItemId, CancellationToken cancellationToken = default)
+    public Task<Guid> EditFailedOutboxItemAsync(
+        Guid accountId, Guid outboxItemId, CancellationToken cancellationToken = default) =>
+        EditFailedOutboxItemAsync(accountId, outboxItemId, null, cancellationToken);
+
+    public Task<Guid> EditFailedOutboxItemAsync(OutboxItemInfo inspected, CancellationToken cancellationToken = default) =>
+        EditFailedOutboxItemAsync(inspected.AccountId, inspected.Id, inspected, cancellationToken);
+
+    private async Task<Guid> EditFailedOutboxItemAsync(Guid accountId, Guid id, OutboxItemInfo? inspected, CancellationToken ct)
     {
-        var item = await RequireOutboxItemAsync(accountId, outboxItemId, cancellationToken).ConfigureAwait(false);
-        return await WithOutboxStoreAsync(() => _outbox.RestoreDraftAsync(item, cancellationToken), cancellationToken)
-            .ConfigureAwait(false);
+        var item = await RequireOutboxItemAsync(accountId, id, ct).ConfigureAwait(false);
+        if (inspected is not null && !IsCurrentAttempt(item, inspected))
+            throw new InvalidOperationException("Outbox item changed. Refresh before editing.");
+        return await WithOutboxStoreAsync(() => _outbox.RestoreDraftAsync(item, ct), ct).ConfigureAwait(false);
     }
 
     public async Task ResolveOutboxItemAsync(
@@ -283,8 +312,16 @@ public sealed partial class MailtideApp
     }
 
     private static bool IsCurrentAttempt(OutboxItemRecord item, OutboxItemInfo inspected) =>
-        item.State == inspected.State && item.UpdatedAt == inspected.UpdatedAt
-        && OutboxAttemptLog.Decode(item.AttemptsJson).Count == inspected.Attempts.Count;
+        item.AccountId == inspected.AccountId && item.Id == inspected.Id
+        && item.State == inspected.State && item.UpdatedAt == inspected.UpdatedAt
+        && item.ErrorMessage == inspected.ErrorMessage && item.Subject == inspected.Subject
+        && item.BodyText == inspected.BodyText && (item.AttachmentCount ?? 0) == inspected.AttachmentCount
+        && PackedStringList.Decode(item.ToAddresses).SequenceEqual(inspected.ToAddresses)
+        && PackedStringList.Decode(item.CcAddresses).SequenceEqual(inspected.CcAddresses)
+        && PackedStringList.Decode(item.BccAddresses).SequenceEqual(inspected.BccAddresses)
+        && !inspected.HistoryDamaged
+        && OutboxAttemptLog.Read(item.AttemptsJson, item.State) is { } history
+        && history.SequenceEqual(inspected.Attempts);
 
     public Task DiscardOutboxItemAsync(Guid accountId, Guid outboxItemId, CancellationToken cancellationToken = default) =>
         DiscardOutboxItemAsync(accountId, outboxItemId, null, cancellationToken);
@@ -298,6 +335,8 @@ public sealed partial class MailtideApp
         var item = await FindOutboxItemAsync(accountId, outboxItemId, cancellationToken).ConfigureAwait(false);
         if (item is null)
             return;
+        if (!OutboxStateMachine.HasValidHistory(item))
+            throw new InvalidOperationException(OutboxStateMachine.HistoryError);
         if (inspected is not null && !IsCurrentAttempt(item, inspected))
             throw new InvalidOperationException("Outbox item changed. Check the current attempt before discarding.");
         if (item.State == OutboxItemState.Accepted)
@@ -305,21 +344,8 @@ public sealed partial class MailtideApp
             await CleanAcceptedAsync(item).ConfigureAwait(false);
             return;
         }
-        var attachments = await WithOutboxStoreAsync(() => _outbox.AttachmentsAsync(item, cancellationToken), cancellationToken)
-            .ConfigureAwait(false);
-        if (!await WithOutboxStoreAsync(() => _outbox.RemoveAsync(item, cancellationToken), cancellationToken).ConfigureAwait(false))
+        if (!await RemoveOutboxAndFilesAsync(item, cancellationToken).ConfigureAwait(false))
             throw new InvalidOperationException("Outbox item changed. Check the result before discarding.");
-        foreach (var attachment in attachments)
-        {
-            try
-            {
-                DeleteBlobIfPresent(OutboxBlobPath(attachment));
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException)
-            {
-                // Explicit discard removes the Message even if a file is locked.
-            }
-        }
     }
 
     private Task<List<OutboxItemRecord>> LoadOutboxAsync(Guid accountId, CancellationToken token) =>

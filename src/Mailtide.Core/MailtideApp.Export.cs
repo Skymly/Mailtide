@@ -1,3 +1,4 @@
+using Mailtide.Core.Smtp;
 using Mailtide.Core.Store;
 using Microsoft.EntityFrameworkCore;
 
@@ -31,6 +32,7 @@ public sealed partial class MailtideApp
                 .Where(item => item.AccountId == accountId && item.MessageId == messageId)
                 .ToListAsync(cancellationToken)
                 .ConfigureAwait(false);
+            await RequireAttachmentSourceAsync(accountId, messageId, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -39,10 +41,18 @@ public sealed partial class MailtideApp
         await WriteRfc822SnapshotAsync(message, attachments, destination, cancellationToken).ConfigureAwait(false);
     }
 
-    private async Task WriteRfc822SnapshotAsync(MessageRecord message, IReadOnlyList<AttachmentRecord> attachments,
-        Stream destination, CancellationToken cancellationToken)
+    // Another window can delete a message and its attachments between the two
+    // reads. Never mistake the resulting empty list for a complete snapshot.
+    private async Task RequireAttachmentSourceAsync(Guid accountId, Guid messageId, CancellationToken ct)
     {
-        var parts = new List<(string FileName, string ContentType, byte[] Content)>();
+        if (!await _db.Messages.AnyAsync(m => m.AccountId == accountId && m.Id == messageId, ct).ConfigureAwait(false))
+            throw new InvalidOperationException("The source message was removed. Refresh before continuing.");
+    }
+
+    private async Task WriteRfc822SnapshotAsync(MessageRecord message, IReadOnlyList<AttachmentRecord> attachments,
+        Stream destination, CancellationToken cancellationToken, bool forwarding = false)
+    {
+        var parts = new List<OutboundAttachment>(attachments.Count);
         try
         {
             foreach (var attachment in attachments)
@@ -51,7 +61,7 @@ public sealed partial class MailtideApp
                     throw new InvalidOperationException("An original attachment isn't available offline.");
                 var path = StoredBlobPath(message.AccountId, attachment.BlobRelativePath);
                 var bytes = await File.ReadAllBytesAsync(path, cancellationToken).ConfigureAwait(false);
-                parts.Add((attachment.FileName, attachment.ContentType, bytes));
+                parts.Add(new(attachment.FileName, attachment.ContentType, bytes) { ContentId = attachment.ContentId });
             }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException)
@@ -59,12 +69,12 @@ public sealed partial class MailtideApp
             throw new InvalidOperationException("Could not read every original attachment. Check the local files.", ex);
         }
 
-        MessageRfc822.Write(
+        MessageRfc822.WriteSnapshot(
             destination,
             message.FromAddress,
             PackedStringList.Decode(message.ToAddresses),
             PackedStringList.Decode(message.CcAddresses),
-            PackedStringList.Decode(message.BccAddresses),
+            forwarding ? [] : PackedStringList.Decode(message.BccAddresses),
             PackedStringList.Decode(message.ReplyToAddresses),
             message.Subject,
             message.ReceivedAt,

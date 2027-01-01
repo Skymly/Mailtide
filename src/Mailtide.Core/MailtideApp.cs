@@ -1,4 +1,3 @@
-using System.Security.Cryptography;
 using System.Collections.Concurrent;
 using Mailtide.Core.Auth;
 using Mailtide.Core.Imap;
@@ -786,7 +785,7 @@ public sealed partial class MailtideApp : IAsyncDisposable
         {
             var messages = _db.Messages.Where(m => m.AccountId == accountId && m.MailboxId == mailboxId);
             var headers = await MessageHeaders(messages).ToListAsync(cancellationToken).ConfigureAwait(false);
-            return ReplyThreadIndex.Group(headers);
+            return ReplyThreadIndex.Group(headers, cancellationToken);
         }
         finally
         {
@@ -822,7 +821,7 @@ public sealed partial class MailtideApp : IAsyncDisposable
         {
             var headers = await MessageHeaders(UnifiedInboxMessages())
                 .ToListAsync(cancellationToken).ConfigureAwait(false);
-            return ReplyThreadIndex.Group(headers);
+            return ReplyThreadIndex.Group(headers, cancellationToken);
         }
         finally
         {
@@ -1092,33 +1091,53 @@ public sealed partial class MailtideApp : IAsyncDisposable
         }
     }
 
-    public async Task DiscardDraftAsync(
+    public Task DiscardDraftAsync(
         Guid accountId,
         Guid draftId,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default) =>
+        DiscardDraftCoreAsync(accountId, draftId, null, null, cancellationToken);
+
+    public Task DiscardDraftAsync(DraftInfo reviewed, IReadOnlyCollection<Guid> attachmentIds,
+        CancellationToken cancellationToken = default) =>
+        DiscardDraftCoreAsync(reviewed.AccountId, reviewed.Id, reviewed, attachmentIds.ToHashSet(), cancellationToken);
+
+    private async Task DiscardDraftCoreAsync(Guid accountId, Guid draftId, DraftInfo? reviewed,
+        HashSet<Guid>? attachmentIds, CancellationToken cancellationToken)
     {
-        await _dbGate.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
+        using var lease = ReserveDraftAttachments(accountId, draftId);
+        var journal = new SyncBlobJournal(_appDataDirectory, accountId);
+        await journal.CommitAsync(_db, _dbGate, async files =>
         {
+            _db.ChangeTracker.Clear();
+            if (_pendingDraftAttachments.ContainsKey(draftId))
+                throw new InvalidOperationException("Wait for the current attachments to finish saving.");
             var draft = await _db.Drafts
                 .SingleOrDefaultAsync(d => d.AccountId == accountId && d.Id == draftId, cancellationToken)
                 .ConfigureAwait(false);
             if (draft is null)
             {
+                // Removing the Account already discarded its drafts. The editor can
+                // close its local copy after confirmation without recreating anything.
+                if (reviewed is not null && await _db.Accounts.AnyAsync(a => a.Id == accountId, cancellationToken)
+                    .ConfigureAwait(false))
+                    throw DraftChanged();
                 return;
             }
 
-            await DeleteDraftAttachmentsLockedAsync(accountId, draftId, cancellationToken).ConfigureAwait(false);
+            if (reviewed is not null) CheckDraft(draft, reviewed);
+            var attachments = await _db.DraftAttachments
+                .Where(a => a.AccountId == accountId && a.DraftId == draftId)
+                .ToListAsync(cancellationToken).ConfigureAwait(false);
+            if (attachmentIds is not null && !attachmentIds.SetEquals(attachments.Select(a => a.Id)))
+                throw DraftChanged();
+            files.Retire(attachments.Select(a => a.BlobRelativePath));
+            _db.DraftAttachments.RemoveRange(attachments);
             _db.Drafts.Remove(draft);
             await _db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
-        }
-        finally
-        {
-            _dbGate.Release();
-        }
+        }, cancellationToken).ConfigureAwait(false);
     }
 
-    private readonly Dictionary<Guid, int> _pendingDraftAttachments = [];
+    private readonly ConcurrentDictionary<Guid, byte> _pendingDraftAttachments = new();
 
     public async Task<DraftAttachmentInfo> AddDraftAttachmentAsync(
         Guid accountId,
@@ -1128,88 +1147,12 @@ public sealed partial class MailtideApp : IAsyncDisposable
         byte[] content,
         CancellationToken cancellationToken = default)
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(fileName);
-        ArgumentException.ThrowIfNullOrWhiteSpace(contentType);
         ArgumentNullException.ThrowIfNull(content);
-        contentType = AttachmentContentType.Resolve(fileName, contentType);
-
-        await _dbGate.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
-        {
-            var draftExists = await _db.Drafts
-                .AsNoTracking()
-                .AnyAsync(d => d.AccountId == accountId && d.Id == draftId, cancellationToken)
-                .ConfigureAwait(false);
-            if (!draftExists)
-            {
-                throw new InvalidOperationException($"Draft '{draftId}' was not found.");
-            }
-
-            _pendingDraftAttachments[draftId] = _pendingDraftAttachments.GetValueOrDefault(draftId) + 1;
-        }
-        finally
-        {
-            _dbGate.Release();
-        }
-
-        var attachmentId = Guid.NewGuid();
-        var blobRelativePath = BlobRelativePath(accountId, attachmentId);
-        var blobPath = Path.Combine(_appDataDirectory, blobRelativePath);
-        var saved = false;
-        try
-        {
-            var digest = Convert.ToHexString(SHA256.HashData(content));
-            Directory.CreateDirectory(Path.GetDirectoryName(blobPath)!);
-            await File.WriteAllBytesAsync(blobPath, content, cancellationToken).ConfigureAwait(false);
-
-            var record = new DraftAttachmentRecord
-            {
-                Id = attachmentId,
-                AccountId = accountId,
-                DraftId = draftId,
-                FileName = fileName,
-                ContentType = contentType,
-                BlobRelativePath = blobRelativePath,
-                ContentSha256 = digest,
-            };
-            await _dbGate.WaitAsync(cancellationToken).ConfigureAwait(false);
-            try
-            {
-                await using var tx = await _db.Database.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
-                if (!await _db.Drafts.AsNoTracking().AnyAsync(d => d.AccountId == accountId && d.Id == draftId, cancellationToken)
-                    .ConfigureAwait(false))
-                    throw new InvalidOperationException("Draft no longer exists.");
-                _db.DraftAttachments.Add(record);
-                await _db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
-                await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
-                saved = true;
-            }
-            catch
-            {
-                _db.Entry(record).State = EntityState.Detached;
-                throw;
-            }
-            finally
-            {
-                _dbGate.Release();
-            }
-            return new DraftAttachmentInfo(record.Id, record.DraftId, record.AccountId, record.FileName, record.ContentType);
-        }
-        finally
-        {
-            await _dbGate.WaitAsync().ConfigureAwait(false);
-            try
-            {
-                if (--_pendingDraftAttachments[draftId] == 0)
-                    _pendingDraftAttachments.Remove(draftId);
-            }
-            finally
-            {
-                _dbGate.Release();
-            }
-            if (!saved)
-                DeleteBlobIfPresent(blobPath);
-        }
+        using var selection = BeginDraftAttachmentSelection(accountId, draftId);
+        var added = await selection.AddAsync(
+            [new(fileName, contentType, _ => Task.FromResult<Stream>(new MemoryStream(content, writable: false)))],
+            cancellationToken: cancellationToken).ConfigureAwait(false);
+        return added.Single();
     }
 
     public async Task<IReadOnlyList<DraftAttachmentInfo>> ListDraftAttachmentsAsync(
@@ -1227,7 +1170,7 @@ public sealed partial class MailtideApp : IAsyncDisposable
                 .ToListAsync(cancellationToken)
                 .ConfigureAwait(false);
             return records
-                .Select(a => new DraftAttachmentInfo(a.Id, a.DraftId, a.AccountId, a.FileName, a.ContentType))
+                .Select(ToDraftAttachmentInfo)
                 .ToList();
         }
         finally
@@ -1241,55 +1184,18 @@ public sealed partial class MailtideApp : IAsyncDisposable
         Guid attachmentId,
         CancellationToken cancellationToken = default)
     {
-        await _dbGate.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
+        var journal = new SyncBlobJournal(_appDataDirectory, accountId);
+        await journal.CommitAsync(_db, _dbGate, async files =>
         {
-            var record = await _db.DraftAttachments
-                .SingleOrDefaultAsync(
-                    a => a.AccountId == accountId && a.Id == attachmentId,
-                    cancellationToken)
-                .ConfigureAwait(false);
-            if (record is null)
-            {
-                return;
-            }
-
-            var blobPath = StoredBlobPath(accountId, record.BlobRelativePath);
-            if (File.Exists(blobPath))
-            {
-                File.Delete(blobPath);
-            }
-
+            _db.ChangeTracker.Clear();
+            var record = await _db.DraftAttachments.SingleOrDefaultAsync(
+                a => a.AccountId == accountId && a.Id == attachmentId, cancellationToken).ConfigureAwait(false);
+            if (record is null) return;
+            files.Retire([record.BlobRelativePath]);
             _db.DraftAttachments.Remove(record);
             await _db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
-        }
-        finally
-        {
-            _dbGate.Release();
-        }
+        }, cancellationToken).ConfigureAwait(false);
     }
-
-    private async Task DeleteDraftAttachmentsLockedAsync(
-        Guid accountId,
-        Guid draftId,
-        CancellationToken cancellationToken)
-    {
-        var attachments = await _db.DraftAttachments
-            .Where(a => a.AccountId == accountId && a.DraftId == draftId)
-            .ToListAsync(cancellationToken)
-            .ConfigureAwait(false);
-        foreach (var attachment in attachments)
-        {
-            var blobPath = StoredBlobPath(accountId, attachment.BlobRelativePath);
-            if (File.Exists(blobPath))
-            {
-                File.Delete(blobPath);
-            }
-        }
-
-        _db.DraftAttachments.RemoveRange(attachments);
-    }
-
 
     public ValueTask DisposeAsync()
     {
@@ -1341,10 +1247,13 @@ public sealed partial class MailtideApp : IAsyncDisposable
             ? AccountStatus.AuthenticationFailed()
             : AccountStatus.Error(SyncFailedMessage);
 
-    private static string MapSendFailure(Exception ex) =>
-        ex is SmtpAuthenticationException
-            ? AuthenticationFailedMessage
-            : SendFailedMessage;
+    private static string MapSendFailure(Exception ex) => ex switch
+    {
+        SmtpAuthenticationException => AuthenticationFailedMessage,
+        SmtpProtocolException { RequiresSmtpUtf8: true } =>
+            "The server does not support SMTPUTF8. Review the sender and recipient addresses before retrying.",
+        _ => SendFailedMessage,
+    };
 
     private static string EncodeReplyReferences(string existingJson, string? internetMessageId)
     {
@@ -1474,13 +1383,15 @@ public sealed partial class MailtideApp : IAsyncDisposable
             BodyHtml = record.BodyHtml,
         };
 
-    private static OutboxItemInfo ToOutboxItemInfo(OutboxItemRecord record) =>
-        new(
+    private static OutboxItemInfo ToOutboxItemInfo(OutboxItemRecord record)
+    {
+        var history = OutboxAttemptLog.Read(record.AttemptsJson, record.State);
+        return new(
             record.Id,
             record.AccountId,
             record.State,
             record.Subject,
-            record.ErrorMessage,
+            history is null ? OutboxStateMachine.HistoryError : record.ErrorMessage,
             record.UpdatedAt)
         {
             ToAddresses = PackedStringList.Decode(record.ToAddresses),
@@ -1488,8 +1399,10 @@ public sealed partial class MailtideApp : IAsyncDisposable
             BccAddresses = PackedStringList.Decode(record.BccAddresses),
             AttachmentCount = record.AttachmentCount ?? 0,
             BodyText = record.BodyText,
-            Attempts = OutboxAttemptLog.Decode(record.AttemptsJson),
+            HistoryDamaged = history is null,
+            Attempts = history ?? [],
         };
+    }
 
     private void RaiseInboxArrivals(IReadOnlyList<InboxArrival> arrivals)
     {
