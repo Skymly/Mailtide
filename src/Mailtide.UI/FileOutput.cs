@@ -1,3 +1,5 @@
+using System.ComponentModel;
+using System.Runtime.InteropServices;
 using Mailtide.Core;
 
 namespace Mailtide.UI;
@@ -51,7 +53,7 @@ public static class FileOutput
                 var destination = Path.Combine(directory, leaf);
                 try
                 {
-                    File.Move(staged, destination, overwrite: false);
+                    MoveNew(staged, destination);
                     published = true;
                     return destination;
                 }
@@ -67,6 +69,34 @@ public static class FileOutput
             if (!published) File.Delete(staged);
         }
     }
+
+    private static void MoveNew(string staged, string destination)
+    {
+        if (!OperatingSystem.IsLinux() || OperatingSystem.IsAndroid())
+        {
+            File.Move(staged, destination, overwrite: false);
+            return;
+        }
+
+        // On Linux, File.Move can check for an absent target and then call rename,
+        // which replaces a file another writer published between those operations.
+        // Ask the kernel to check and publish in one operation, even across processes.
+        const int atFdcwd = -100;
+        const uint renameNoReplace = 1;
+        try
+        {
+            if (RenameAt2(atFdcwd, staged, atFdcwd, destination, renameNoReplace) != 0)
+                throw new IOException("Could not publish the file without replacing an existing entry.",
+                    new Win32Exception(Marshal.GetLastPInvokeError()));
+        }
+        catch (EntryPointNotFoundException ex)
+        {
+            throw new IOException("Atomic file publication requires renameat2 on Linux.", ex);
+        }
+    }
+
+    [DllImport("libc", EntryPoint = "renameat2", SetLastError = true)]
+    private static extern int RenameAt2(int oldDirectory, string oldPath, int newDirectory, string newPath, uint flags);
 
     public static async Task<string> CreateDragAsync(
         string name, Func<Stream, CancellationToken, Task> write, CancellationToken cancellationToken = default)

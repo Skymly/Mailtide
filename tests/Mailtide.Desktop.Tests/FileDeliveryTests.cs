@@ -230,6 +230,41 @@ public sealed class FileDeliveryTests
     }
 
     [TestMethod]
+    public async Task Concurrent_writers_to_one_explicit_path_have_a_single_winner()
+    {
+        using var f = new DesktopAppFixture();
+        var root = Directory.CreateDirectory(Path.Combine(f.AppDataDirectory, "fixed")).FullName;
+        var target = Path.Combine(root, "résumé.txt");
+        const int count = 8;
+        var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var entered = 0;
+        async Task<int> AttemptAsync(int index)
+        {
+            try
+            {
+                await FileOutput.WriteNewAsync(target, async (file, token) =>
+                {
+                    await file.WriteAsync(new byte[] { (byte)index }, token);
+                    if (Interlocked.Increment(ref entered) == count) ready.TrySetResult();
+                    await ready.Task.WaitAsync(TimeSpan.FromSeconds(20), token);
+                });
+                return index;
+            }
+            catch (IOException) when (File.Exists(target))
+            {
+                return 0;
+            }
+        }
+
+        var results = await Task.WhenAll(Enumerable.Range(1, count).Select(AttemptAsync));
+        Assert.AreEqual(count, entered);
+        var winners = results.Where(index => index != 0).ToArray();
+        Assert.HasCount(1, winners);
+        CollectionAssert.AreEqual(new byte[] { (byte)winners[0] }, await File.ReadAllBytesAsync(target));
+        Assert.HasCount(1, Directory.GetFileSystemEntries(root));
+    }
+
+    [TestMethod]
     [DataRow(true)]
     [DataRow(false)]
     public async Task Cancelled_or_failed_drag_removes_its_own_staging_area(bool cancel)
