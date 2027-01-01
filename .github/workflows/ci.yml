@@ -49,10 +49,19 @@ jobs:
         timeout-minutes: 15
         run: |
           export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$PATH"
+          # Keep avdmanager and the emulator on the same disposable AVD registry.
+          export ANDROID_USER_HOME="$RUNNER_TEMP/mailtide-android"
+          export ANDROID_EMULATOR_HOME="$ANDROID_USER_HOME"
+          export ANDROID_AVD_HOME="$ANDROID_USER_HOME/avd"
+          mkdir -p "$ANDROID_AVD_HOME"
           sdkmanager "emulator" "system-images;android-34;google_apis;x86_64"
           echo no | avdmanager create avd -n MailtideDelivery34 -k "system-images;android-34;google_apis;x86_64" -d medium_tablet
+          "$ANDROID_HOME/emulator/emulator" -list-avds | grep -Fx MailtideDelivery34
           sudo chown "$(id -u)" /dev/kvm
           adb start-server
           "$ANDROID_HOME/emulator/emulator" -avd MailtideDelivery34 -port 5554 -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader -memory 3072 -cores 2 -no-metrics &
           trap 'adb -s emulator-5554 emu kill || true' EXIT
-          python3 tests/AndroidSmoke/smoke.py "$SMOKE_APK" --serial emulator-5554
+          if ! python3 tests/AndroidSmoke/smoke.py "$SMOKE_APK" --serial emulator-5554; then
+            adb -s emulator-5554 logcat -d -t 100 -s MailtideSmoke AndroidRuntime mono-rt || true
+            exit 1
+          fi
