@@ -5,14 +5,16 @@ namespace Mailtide.UI;
 /// <summary>
 /// UI-framework-agnostic compose / Outbox surface. Issues Core intents only.
 /// </summary>
-public sealed class ComposeOutboxShell
+public sealed partial class ComposeOutboxShell
 {
     private readonly MailtideApp _app;
     private readonly SemaphoreSlim _saveGate = new(1, 1);
     private long _draftContext;
+    private (long Context, DraftReplyHeaders Headers)? _pendingReply;
     private AttachmentSelection? _selection;
 
     internal bool IsChoosingAttachments => _selection is not null;
+    internal void CancelAttachmentSelection() => _selection?.Cancel();
     internal long DraftContext => _draftContext;
 
     internal AttachmentSelection BeginAttachmentSelection()
@@ -30,7 +32,8 @@ public sealed class ComposeOutboxShell
         private readonly Guid _account;
         private readonly long _context;
         private Guid? _draft;
-        private IDisposable? _lease;
+        private DraftAttachmentSelection? _lease;
+        private readonly CancellationTokenSource _closing = new();
 
         internal AttachmentSelection(ComposeOutboxShell owner)
         {
@@ -39,11 +42,12 @@ public sealed class ComposeOutboxShell
             _context = owner._draftContext;
             _draft = owner.SelectedDraftId;
             if (_draft is { } id)
-                _lease = owner._app.ReserveDraftAttachments(_account, id);
+                _lease = owner._app.BeginDraftAttachmentSelection(_account, id);
         }
 
         internal void CheckCurrent()
         {
+            _closing.Token.ThrowIfCancellationRequested();
             if (_owner.SelectedAccountId != _account || _owner._draftContext != _context
                 || _owner.SelectedDraftId != _draft)
                 throw new InvalidOperationException("Draft changed. Check its attachments before sending.");
@@ -59,11 +63,29 @@ public sealed class ComposeOutboxShell
             CheckCurrent();
             if (_draft is not { } id)
                 throw new InvalidOperationException("Save the draft before attaching a file.");
-            _lease = _owner._app.ReserveDraftAttachments(_account, id);
+            _lease = _owner._app.BeginDraftAttachmentSelection(_account, id);
+        }
+
+        internal async Task AddAsync(IReadOnlyList<DraftAttachmentSource> files)
+        {
+            CheckCurrent();
+            if (_lease is null) throw new InvalidOperationException("Save the draft before attaching a file.");
+            var added = await _lease.AddAsync(files, () => Volatile.Read(ref _owner._draftContext) == _context,
+                _closing.Token).ConfigureAwait(true);
+            CheckCurrent();
+            _owner.DraftAttachments = _owner.DraftAttachments.Concat(added)
+                .OrderBy(a => a.FileName, StringComparer.Ordinal).ToArray();
+        }
+
+        public void Cancel()
+        {
+            _closing.Cancel();
+            _lease?.Dispose();
         }
 
         public void Dispose()
         {
+            _closing.Dispose();
             _lease?.Dispose();
             if (_owner._selection == this)
                 _owner._selection = null;
@@ -99,18 +121,77 @@ public sealed class ComposeOutboxShell
 
     public async Task SelectAccountAsync(Guid accountId, CancellationToken cancellationToken = default)
     {
-        if (SelectedAccountId != accountId)
+        if (SelectedAccountId == accountId)
         {
-            _draftContext++;
-            SelectedDraft = null;
+            await RefreshListsAsync(accountId, cancellationToken).ConfigureAwait(false);
+            return;
         }
 
+        // Do not orphan the current editor if either target list fails to load.
+        var request = Interlocked.Increment(ref _refreshSequence);
+        var context = _draftContext;
+        var drafts = await _app.ListDraftsAsync(accountId, cancellationToken).ConfigureAwait(true);
+        var outbox = await _app.ListOutboxAsync(accountId, cancellationToken).ConfigureAwait(true);
+        if (request != Interlocked.Read(ref _refreshSequence) || context != _draftContext)
+            throw new InvalidOperationException("Draft changed while switching accounts. Try again.");
+        _draftContext++;
+        SelectedDraft = null;
+        DraftAttachments = [];
         SelectedAccountId = accountId;
-        await RefreshListsAsync(accountId, cancellationToken).ConfigureAwait(false);
+        Drafts = drafts;
+        OutboxItems = outbox;
     }
 
     public Task RememberLastFromAsync(Guid accountId, CancellationToken cancellationToken = default) =>
         _app.SetPreferenceAsync(LastFromPreferenceKey, accountId.ToString("D"), cancellationToken);
+
+    // Navigation can leave a draft behind. Changing From keeps the editor's text,
+    // so validate the original binding before replacing any compose state.
+    internal async Task ChangeSenderAsync(AccountInfo displayed)
+    {
+        var accountId = displayed.Id;
+        var context = _draftContext;
+        var original = RequireSelectedAccount();
+        await _saveGate.WaitAsync().ConfigureAwait(true);
+        try
+        {
+            var accounts = await _app.ListAccountsAsync().ConfigureAwait(true);
+            if (!accounts.Any(a => a.Id == original) || !accounts.Any(a => a.Id == accountId))
+                throw new InvalidOperationException("Account removed. Keep a copy of your text before reopening Drafts.");
+            RequireSender(accounts, displayed);
+            var drafts = await _app.ListDraftsAsync(accountId).ConfigureAwait(true);
+            var outbox = await _app.ListOutboxAsync(accountId).ConfigureAwait(true);
+            var reviewed = SelectedDraft;
+            using var reservation = reviewed is null ? null : _app.ReserveDraftAttachments(original, reviewed.Id);
+            if (reviewed is not null)
+            {
+                var latest = await _app.ReviewDraftAsync(original, reviewed.Id).ConfigureAwait(true);
+                if (latest is null || !reviewed.SameRevision(latest.Draft) || latest.Attachments.Count != 0)
+                    throw new InvalidOperationException("Draft or attachments changed. Review the original before changing From.");
+            }
+            if (context != _draftContext || IsChoosingAttachments || DraftAttachments.Count != 0 || reviewed != SelectedDraft)
+                throw new InvalidOperationException("Draft changed. Check its attachments before changing From.");
+
+            var headers = reviewed is not null ? new DraftReplyHeaders(reviewed)
+                : _pendingReply is { } pending && pending.Context == context ? pending.Headers : null;
+            _draftContext++;
+            _pendingReply = headers is null ? null : (_draftContext, headers);
+            SelectedAccountId = accountId;
+            SelectedDraft = null;
+            Drafts = drafts;
+            OutboxItems = outbox;
+        }
+        finally { _saveGate.Release(); }
+    }
+
+    private static void RequireSender(IReadOnlyList<AccountInfo> accounts, AccountInfo displayed)
+    {
+        if (!accounts.Any(a => a.Id == displayed.Id && a.EmailAddress == displayed.EmailAddress))
+            throw new InvalidOperationException("Sender changed. Refresh Accounts before sending.");
+    }
+
+    internal async Task CheckSenderAsync(AccountInfo displayed) =>
+        RequireSender(await _app.ListAccountsAsync().ConfigureAwait(false), displayed);
 
     public async Task<Guid?> GetLastFromAsync(CancellationToken cancellationToken = default)
     {
@@ -174,6 +255,9 @@ public sealed class ComposeOutboxShell
         return token => SaveDraftCoreAsync(content, accountId, context, refresh: false, token);
     }
 
+    internal bool MatchesEditor(DraftContent content) =>
+        SelectedDraft is { } saved && Matches(saved, content) && _saveGate.CurrentCount != 0;
+
     private static bool Matches(DraftInfo saved, DraftContent content) =>
         saved.Subject == content.Subject && saved.BodyText == content.BodyText && saved.BodyHtml == content.BodyHtml
         && saved.ToAddresses.SequenceEqual(content.ToAddresses)
@@ -194,11 +278,15 @@ public sealed class ComposeOutboxShell
             // undo may have restored the text visible before a pending autosave.
             if (!refresh && previous is not null && Matches(previous, content))
                 return;
+            if (previous is null && _pendingReply is { } reply && reply.Context == context)
+                content = content with { ReplyHeaders = reply.Headers };
             var saved = previous is null
                 ? await _app.SaveDraftAsync(accountId, content, cancellationToken: cancellationToken).ConfigureAwait(false)
-                : await _app.SaveDraftIfUnchangedAsync(previous, content, cancellationToken).ConfigureAwait(false);
+                : await _app.SaveDraftIfUnchangedAsync(previous, DraftAttachments.Select(a => a.Id).ToArray(),
+                    content, cancellationToken).ConfigureAwait(false);
             EnsureCurrent(previous?.Id);
             SelectedDraft = saved;
+            _pendingReply = null;
             if (!refresh) return;
             await RefreshListsAsync(accountId, cancellationToken).ConfigureAwait(false);
             EnsureCurrent(saved.Id);
@@ -220,112 +308,70 @@ public sealed class ComposeOutboxShell
         CancellationToken cancellationToken = default)
     {
         var accountId = RequireSelectedAccount();
-        var draft = Drafts.FirstOrDefault(item => item.Id == draftId);
-        if (draft is null)
-        {
-            Drafts = await _app.ListDraftsAsync(accountId, cancellationToken).ConfigureAwait(false);
-            draft = Drafts.FirstOrDefault(item => item.Id == draftId);
-        }
-
-        if (draft is null)
-        {
-            throw new InvalidOperationException($"Draft '{draftId}' was not found.");
-        }
-
-        _draftContext++;
-        SelectedDraft = draft;
-        DraftAttachments = await _app
-            .ListDraftAttachmentsAsync(accountId, draft.Id, cancellationToken)
-            .ConfigureAwait(false);
-        return draft;
+        var context = ++_draftContext;
+        var drafts = await _app.ListDraftsAsync(accountId, cancellationToken).ConfigureAwait(false);
+        var snapshot = await _app.ReviewDraftAsync(accountId, draftId, cancellationToken).ConfigureAwait(true)
+            ?? throw new InvalidOperationException("Draft changed. Open the latest draft from the list.");
+        if (_draftContext != context || SelectedAccountId != accountId)
+            throw new InvalidOperationException("Draft changed while opening. Select it again.");
+        Drafts = drafts;
+        SelectedDraft = snapshot.Draft;
+        DraftAttachments = snapshot.Attachments;
+        return snapshot.Draft;
     }
 
-    public async Task<DraftInfo> StartForwardAsync(
-        Guid accountId,
-        Guid messageId,
-        CancellationToken cancellationToken = default)
-    {
-        var draft = await _app
-            .StartForwardAsync(accountId, messageId, cancellationToken)
-            .ConfigureAwait(false);
-        _draftContext++;
-        SelectedAccountId = accountId;
-        SelectedDraft = draft;
-        await RefreshListsAsync(accountId, cancellationToken).ConfigureAwait(false);
-        return draft;
-    }
+    public Task<DraftInfo> StartForwardAsync(
+        Guid accountId, Guid messageId, CancellationToken cancellationToken = default) =>
+        OpenCreatedDraftAsync(accountId, () => _app.StartForwardAsync(accountId, messageId, cancellationToken),
+            cancellationToken);
 
-    public async Task<DraftInfo> StartForwardAsAttachmentAsync(
-        Guid accountId,
-        Guid messageId,
-        CancellationToken cancellationToken = default)
-    {
-        var draft = await _app
-            .StartForwardAsAttachmentAsync(accountId, messageId, cancellationToken)
-            .ConfigureAwait(false);
-        _draftContext++;
-        SelectedAccountId = accountId;
-        SelectedDraft = draft;
-        await RefreshListsAsync(accountId, cancellationToken).ConfigureAwait(false);
-        return draft;
-    }
+    public Task<DraftInfo> StartForwardAsAttachmentAsync(
+        Guid accountId, Guid messageId, CancellationToken cancellationToken = default) =>
+        OpenCreatedDraftAsync(accountId, () => _app.StartForwardAsAttachmentAsync(accountId, messageId, cancellationToken),
+            cancellationToken);
 
     public Task<DraftInfo> StartReplyAllAsync(
-        Guid accountId,
-        Guid messageId,
-        CancellationToken cancellationToken = default) =>
+        Guid accountId, Guid messageId, CancellationToken cancellationToken = default) =>
         StartReplyAllAsync(accountId, messageId, quoteBody: null, cancellationToken);
 
-    public async Task<DraftInfo> StartReplyAllAsync(
-        Guid accountId,
-        Guid messageId,
-        string? quoteBody,
-        CancellationToken cancellationToken = default)
-    {
-        var draft = await _app
-            .StartReplyAllAsync(accountId, messageId, quoteBody, cancellationToken)
-            .ConfigureAwait(false);
-        _draftContext++;
-        SelectedAccountId = accountId;
-        SelectedDraft = draft;
-        await RefreshListsAsync(accountId, cancellationToken).ConfigureAwait(false);
-        return draft;
-    }
+    public Task<DraftInfo> StartReplyAllAsync(
+        Guid accountId, Guid messageId, string? quoteBody, CancellationToken cancellationToken = default) =>
+        OpenCreatedDraftAsync(accountId, () => _app.StartReplyAllAsync(accountId, messageId, quoteBody, cancellationToken),
+            cancellationToken);
 
     public Task<DraftInfo> StartReplyAsync(
-        Guid accountId,
-        Guid messageId,
-        CancellationToken cancellationToken = default) =>
+        Guid accountId, Guid messageId, CancellationToken cancellationToken = default) =>
         StartReplyAsync(accountId, messageId, quoteBody: null, cancellationToken);
 
-    public async Task<DraftInfo> StartReplyAsync(
-        Guid accountId,
-        Guid messageId,
-        string? quoteBody,
-        CancellationToken cancellationToken = default)
-    {
-        var draft = await _app
-            .StartReplyAsync(accountId, messageId, quoteBody, cancellationToken)
-            .ConfigureAwait(false);
-        _draftContext++;
-        SelectedAccountId = accountId;
-        SelectedDraft = draft;
-        await RefreshListsAsync(accountId, cancellationToken).ConfigureAwait(false);
-        return draft;
-    }
+    public Task<DraftInfo> StartReplyAsync(
+        Guid accountId, Guid messageId, string? quoteBody, CancellationToken cancellationToken = default) =>
+        OpenCreatedDraftAsync(accountId, () => _app.StartReplyAsync(accountId, messageId, quoteBody, cancellationToken),
+            cancellationToken);
 
-    public async Task<DraftInfo> StartEditAsNewAsync(
-        Guid accountId,
-        Guid messageId,
-        CancellationToken cancellationToken = default)
+    public Task<DraftInfo> StartEditAsNewAsync(
+        Guid accountId, Guid messageId, CancellationToken cancellationToken = default) =>
+        OpenCreatedDraftAsync(accountId, () => _app.StartEditAsNewAsync(accountId, messageId, cancellationToken),
+            cancellationToken);
+
+    private async Task<DraftInfo> OpenCreatedDraftAsync(Guid accountId, Func<Task<DraftInfo>> create,
+        CancellationToken cancellationToken)
     {
-        var draft = await _app
-            .StartEditAsNewAsync(accountId, messageId, cancellationToken)
-            .ConfigureAwait(false);
-        _draftContext++;
+        // Publish the editor and the reviewed file list together. A command
+        // that completed late may have created a persisted draft, but never
+        // takes control of the editor selected in the meantime.
+        var context = ++_draftContext;
+        var draft = await create().ConfigureAwait(true);
+        var drafts = await _app.ListDraftsAsync(accountId, cancellationToken).ConfigureAwait(true);
+        var outbox = await _app.ListOutboxAsync(accountId, cancellationToken).ConfigureAwait(true);
+        var snapshot = await _app.ReviewDraftAsync(accountId, draft.Id, cancellationToken).ConfigureAwait(true);
+        if (context != _draftContext || draft.AccountId != accountId || snapshot is null
+            || !draft.SameRevision(snapshot.Draft))
+            throw new InvalidOperationException("Draft changed while opening. Check the original Account's Drafts.");
         SelectedAccountId = accountId;
         SelectedDraft = draft;
-        await RefreshListsAsync(accountId, cancellationToken).ConfigureAwait(false);
+        DraftAttachments = snapshot.Attachments;
+        Drafts = drafts;
+        OutboxItems = outbox;
         return draft;
     }
 
@@ -341,14 +387,14 @@ public sealed class ComposeOutboxShell
             throw new InvalidOperationException("Save the Draft before attaching a file.");
         }
 
-        await _app
+        var context = _draftContext;
+        var added = await _app
             .AddDraftAttachmentAsync(accountId, draftId, fileName, contentType, content, cancellationToken)
-            .ConfigureAwait(false);
-        var updated = await _app
-            .ListDraftAttachmentsAsync(accountId, draftId, cancellationToken)
-            .ConfigureAwait(false);
-        if (SelectedAccountId == accountId && SelectedDraftId == draftId)
-            DraftAttachments = updated;
+            .ConfigureAwait(true);
+        // Only the local edit has been reviewed. Pulling the entire list here
+        // would silently authorize files added in another window for send/discard.
+        if (context == _draftContext && SelectedDraftId == draftId)
+            DraftAttachments = DraftAttachments.Append(added).OrderBy(a => a.FileName, StringComparer.Ordinal).ToArray();
     }
 
     public async Task RemoveDraftAttachmentAsync(
@@ -356,30 +402,35 @@ public sealed class ComposeOutboxShell
         CancellationToken cancellationToken = default)
     {
         var accountId = RequireSelectedAccount();
+        var context = _draftContext;
+        if (!DraftAttachments.Any(a => a.Id == attachmentId))
+            throw new InvalidOperationException("Draft attachments changed. Reopen the draft before removing a file.");
         await _app
             .RemoveDraftAttachmentAsync(accountId, attachmentId, cancellationToken)
-            .ConfigureAwait(false);
-        if (SelectedDraftId is { } draftId)
-        {
-            DraftAttachments = await _app
-                .ListDraftAttachmentsAsync(accountId, draftId, cancellationToken)
-                .ConfigureAwait(false);
-        }
-        else
-        {
-            DraftAttachments = [];
-        }
+            .ConfigureAwait(true);
+        if (context == _draftContext)
+            DraftAttachments = DraftAttachments.Where(a => a.Id != attachmentId).ToArray();
     }
 
     public async Task DiscardDraftAsync(Guid draftId, CancellationToken cancellationToken = default)
     {
         var accountId = RequireSelectedAccount();
-        await _app.DiscardDraftAsync(accountId, draftId, cancellationToken).ConfigureAwait(false);
-        if (SelectedDraftId == draftId)
+        if (SelectedDraft is not { } reviewed || reviewed.Id != draftId || IsChoosingAttachments)
+            throw new InvalidOperationException("Check the current draft and its attachments before discarding.");
+        var context = _draftContext;
+        var files = DraftAttachments.Select(a => a.Id).ToArray();
+        await _saveGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
         {
+            if (context != _draftContext || SelectedDraft != reviewed)
+                throw new InvalidOperationException("Draft changed. Check it before discarding.");
+            await _app.DiscardDraftAsync(reviewed, files, cancellationToken).ConfigureAwait(false);
+            if (context != _draftContext) return;
             _draftContext++;
             SelectedDraft = null;
+            DraftAttachments = [];
         }
+        finally { _saveGate.Release(); }
 
         await RefreshListsAsync(accountId, cancellationToken).ConfigureAwait(false);
     }
@@ -391,21 +442,33 @@ public sealed class ComposeOutboxShell
         return SendAsync(draft, DraftAttachments.Select(a => a.Id).ToArray(), cancellationToken);
     }
 
-    internal async Task SendAsync(DraftInfo confirmed, IReadOnlyCollection<Guid> attachmentIds,
+    internal async Task<(bool Consumed, bool RefreshFailed)> SendAsync(DraftInfo confirmed, IReadOnlyCollection<Guid> attachmentIds,
         CancellationToken cancellationToken = default)
     {
-        if (IsChoosingAttachments)
-            throw new InvalidOperationException("Wait for the current attachments to finish saving.");
+        var context = _draftContext;
         var accountId = RequireSelectedAccount();
-        if (accountId != confirmed.AccountId || SelectedDraftId != confirmed.Id)
-            throw new InvalidOperationException("This draft changed. Reopen it before sending.");
-        await _app.SendAsync(confirmed, attachmentIds, cancellationToken).ConfigureAwait(false);
-        if (SelectedDraftId == confirmed.Id)
+        await _saveGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
         {
+            if (IsChoosingAttachments)
+                throw new InvalidOperationException("Wait for the current attachments to finish saving.");
+            if (context != _draftContext || accountId != confirmed.AccountId || SelectedDraftId != confirmed.Id)
+                throw new InvalidOperationException("This draft changed. Reopen it before sending.");
+            await _app.SendAsync(confirmed, attachmentIds, cancellationToken).ConfigureAwait(false);
+            if (context != _draftContext || SelectedDraftId != confirmed.Id) return (false, false);
+            // Invalidate any exit save captured while this row was still a Draft.
+            _draftContext++;
             SelectedDraft = null;
+            DraftAttachments = [];
+            Drafts = Drafts.Where(d => d.Id != confirmed.Id).ToArray();
         }
+        finally { _saveGate.Release(); }
 
-        await RefreshListsAsync(accountId, cancellationToken).ConfigureAwait(false);
+        // The queue transaction has committed. A failed read must not invite another send.
+        var refreshFailed = false;
+        try { await RefreshListsAsync(accountId, cancellationToken).ConfigureAwait(false); }
+        catch (Exception) { refreshFailed = true; }
+        return (_draftContext == context + 1 && SelectedDraftId is null, refreshFailed);
     }
 
     public async Task SendNowAsync(CancellationToken cancellationToken = default)
@@ -421,10 +484,18 @@ public sealed class ComposeOutboxShell
         await _app.SyncNowAsync(accountId, cancellationToken).ConfigureAwait(false);
     }
 
-    public async Task RetryOutboxItemAsync(Guid outboxItemId, CancellationToken cancellationToken = default)
+    private OutboxItemInfo ReviewedItem(Guid id) =>
+        OutboxItems.SingleOrDefault(item => item.Id == id)
+        ?? throw new InvalidOperationException("Refresh the Outbox to review this Message.");
+
+    public Task RetryOutboxItemAsync(Guid outboxItemId, CancellationToken cancellationToken = default) =>
+        RetryOutboxItemAsync(ReviewedItem(outboxItemId), cancellationToken);
+
+    internal async Task RetryOutboxItemAsync(OutboxItemInfo item, CancellationToken cancellationToken = default)
     {
         var accountId = RequireSelectedAccount();
-        await _app.RetryOutboxItemAsync(accountId, outboxItemId, cancellationToken).ConfigureAwait(false);
+        if (item.AccountId != accountId) throw new InvalidOperationException("Select the original Account before retrying.");
+        await _app.RetryOutboxItemAsync(item, cancellationToken).ConfigureAwait(false);
         await RefreshListsAsync(accountId, cancellationToken).ConfigureAwait(false);
     }
 
@@ -438,27 +509,31 @@ public sealed class ComposeOutboxShell
         await RefreshListsAsync(accountId, cancellationToken).ConfigureAwait(false);
     }
 
-    public async Task<DraftInfo> EditFailedOutboxItemAsync(Guid id, CancellationToken cancellationToken = default)
+    public Task<DraftInfo> EditFailedOutboxItemAsync(Guid id, CancellationToken cancellationToken = default) =>
+        EditFailedOutboxItemAsync(ReviewedItem(id), cancellationToken);
+
+    internal async Task<DraftInfo> EditFailedOutboxItemAsync(OutboxItemInfo item, CancellationToken cancellationToken = default)
     {
         var accountId = RequireSelectedAccount();
-        var draftId = await _app.EditFailedOutboxItemAsync(accountId, id, cancellationToken).ConfigureAwait(false);
+        var context = _draftContext;
+        if (item.AccountId != accountId) throw new InvalidOperationException("Select the original Account before editing.");
+        var draftId = await _app.EditFailedOutboxItemAsync(item, cancellationToken).ConfigureAwait(false);
         await RefreshListsAsync(accountId, cancellationToken).ConfigureAwait(false);
-        if (SelectedAccountId != accountId)
-            throw new InvalidOperationException("The Message is in the original Account's Drafts.");
+        if (SelectedAccountId != accountId || context != _draftContext)
+            throw new InvalidOperationException("Draft changed. The Message is in the original Account's Drafts.");
         return await SelectDraftAsync(draftId, cancellationToken).ConfigureAwait(false);
     }
 
     public async Task<int> RetryFailedOutboxAsync(CancellationToken cancellationToken = default)
     {
         var accountId = RequireSelectedAccount();
-        var count = await _app.RetryFailedOutboxAsync(accountId, cancellationToken).ConfigureAwait(false);
+        var count = await _app.RetryInspectedFailuresAsync(accountId, OutboxItems, cancellationToken).ConfigureAwait(false);
         await RefreshListsAsync(accountId, cancellationToken).ConfigureAwait(false);
         return count;
     }
 
     public Task DiscardOutboxItemAsync(Guid outboxItemId, CancellationToken cancellationToken = default) =>
-        DiscardOutboxItemAsync(OutboxItems.SingleOrDefault(item => item.Id == outboxItemId)
-            ?? throw new InvalidOperationException("Refresh the Outbox before discarding."), cancellationToken);
+        DiscardOutboxItemAsync(ReviewedItem(outboxItemId), cancellationToken);
 
     public async Task DiscardOutboxItemAsync(OutboxItemInfo inspected, CancellationToken cancellationToken = default)
     {
@@ -469,20 +544,20 @@ public sealed class ComposeOutboxShell
         await RefreshListsAsync(accountId, cancellationToken).ConfigureAwait(false);
     }
 
+    private long _refreshSequence;
+
     private async Task RefreshListsAsync(Guid accountId, CancellationToken cancellationToken)
     {
-        var selected = SelectedDraftId;
+        var request = Interlocked.Increment(ref _refreshSequence);
+        var context = _draftContext;
         var drafts = await _app.ListDraftsAsync(accountId, cancellationToken).ConfigureAwait(false);
         var outbox = await _app.ListOutboxAsync(accountId, cancellationToken).ConfigureAwait(false);
-        var attachments = selected is { } draftId
-            ? await _app.ListDraftAttachmentsAsync(accountId, draftId, cancellationToken).ConfigureAwait(false)
-            : [];
-        if (SelectedAccountId != accountId)
-            return;
+        if (SelectedAccountId != accountId || context != _draftContext
+            || request != Interlocked.Read(ref _refreshSequence)) return;
+        // Only explicit opening or an edit initiated in this editor can
+        // update its reviewed snapshot, even when the row ID is unchanged.
         Drafts = drafts;
         OutboxItems = outbox;
-        if (SelectedDraftId == selected)
-            DraftAttachments = attachments;
     }
 
     private Guid RequireSelectedAccount() =>

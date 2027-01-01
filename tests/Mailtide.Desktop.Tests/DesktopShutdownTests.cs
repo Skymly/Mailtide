@@ -2,6 +2,8 @@ using System.Reflection;
 using Avalonia.Controls;
 using Mailtide.Core;
 using Mailtide.UI;
+using Microsoft.Data.Sqlite;
+using static Mailtide.Desktop.Tests.ComposeTransitionTests;
 
 namespace Mailtide.Desktop.Tests;
 
@@ -24,6 +26,185 @@ public sealed class DesktopShutdownTests
 
     private static SemaphoreSlim DatabaseGate(MailtideApp app) =>
         (SemaphoreSlim)typeof(MailtideApp).GetField("_dbGate", PrivateInstance)!.GetValue(app)!;
+
+    [TestMethod]
+    [DataRow("add")]
+    [DataRow("remove")]
+    public async Task Closing_before_autosave_preserves_local_text_after_an_attachment_only_change(string edit) =>
+        await ShellHost.RunAsync(async () =>
+        {
+            using var fixture = new DesktopAppFixture();
+            await using var app = await fixture.OpenAppAsync();
+            await using var other = await fixture.OpenAppAsync();
+            var account = (await app.AddManualAccountAsync(Login("alpha"))).Id;
+            var draft = await app.SaveDraftAsync(account, new(["to@example.invalid"], "title", "original"));
+            if (edit == "remove")
+                await app.AddDraftAttachmentAsync(account, draft.Id, "old.bin", "application/octet-stream", [1]);
+            var compose = new ComposeOutboxShell(app);
+            var view = new MailShellView(new BrowseShell(app), compose);
+            var window = ShellHost.Show(view);
+            var exit = BindClosing(app, view, window);
+            try
+            {
+                await compose.RememberLastFromAsync(account);
+                await view.InitializeBrowseAsync();
+                view.FindControl<ComboBox>("DraftsCombo")!.SelectedIndex = 0;
+                var body = view.FindControl<TextBox>("ComposeBodyBox")!;
+                await ShellHost.UntilAsync(() => body.Text == "original");
+                if (edit == "add")
+                    await other.AddDraftAttachmentAsync(account, draft.Id, "new.bin", "application/octet-stream", [2]);
+                else
+                    await other.RemoveDraftAttachmentAsync(account, compose.DraftAttachments.Single().Id);
+
+                var conflict = view.FindControl<Control>("DraftConflictBar")!;
+                Assert.IsFalse(conflict.IsVisible);
+                body.Text = "last keystroke";
+                window.Close();
+                if (window.IsVisible) window.Close();
+                await ShellHost.UntilAsync(() => !window.IsVisible || conflict.IsEffectivelyVisible);
+                if (!window.IsVisible) exit();
+
+                await using var reopened = await fixture.OpenAppAsync();
+                var drafts = await reopened.ListDraftsAsync(account);
+                Assert.AreEqual("original", drafts.Single().BodyText);
+                Assert.HasCount(edit == "add" ? 1 : 0, await reopened.ListDraftAttachmentsAsync(account, draft.Id));
+                Assert.IsEmpty(await reopened.ListOutboxAsync(account));
+                Assert.IsTrue(window.IsVisible, $"Window closed; the only saved body is '{drafts.Single().BodyText}'.");
+                Assert.IsTrue(conflict.IsEffectivelyVisible);
+                Assert.IsTrue(body.IsEffectivelyEnabled);
+                Assert.AreEqual("last keystroke", body.Text);
+                Assert.IsFalse(view.FindControl<Button>("SendDraftButton")!.IsEnabled);
+                if (edit == "add")
+                {
+                    Click(view.FindControl<Button>("SaveDraftCopyButton")!);
+                    await ShellHost.UntilAsync(() => !conflict.IsVisible);
+                    window.Close();
+                    await ShellHost.UntilAsync(() => !window.IsVisible);
+                    exit();
+                    var copy = (await reopened.ListDraftsAsync(account)).Single(d => d.Id != draft.Id);
+                    Assert.AreEqual("last keystroke", copy.BodyText);
+                    Assert.IsEmpty(await reopened.ListDraftAttachmentsAsync(account, copy.Id));
+                    Assert.HasCount(1, await reopened.ListDraftAttachmentsAsync(account, draft.Id));
+                }
+            }
+            finally
+            {
+                if (window.IsVisible)
+                {
+                    exit();
+                    window.Close();
+                }
+            }
+        });
+
+    [TestMethod]
+    public async Task A_timed_out_close_keeps_the_existing_draft_editable_and_allows_a_retry() =>
+        await ShellHost.RunAsync(async () =>
+        {
+            using var fixture = new DesktopAppFixture();
+            await using var app = await fixture.OpenAppAsync();
+            var account = (await app.AddManualAccountAsync(Login("alpha"))).Id;
+            var compose = new ComposeOutboxShell(app);
+            var view = new MailShellView(new BrowseShell(app), compose);
+            var window = ShellHost.Show(view);
+            var exit = BindClosing(app, view, window);
+            try
+            {
+                await view.InitializeBrowseAsync();
+                await compose.SelectAccountAsync(account);
+                await compose.SaveDraftAsync("", "", "original");
+                view.FindControl<Control>("ComposeSurface")!.IsVisible = true;
+                var body = view.FindControl<TextBox>("ComposeBodyBox")!;
+                var status = view.FindControl<TextBlock>("AccountActionStatus")!;
+                var gate = DatabaseGate(app);
+                await gate.WaitAsync();
+                try
+                {
+                    body.Text = "first edit";
+                    window.Close();
+                    Assert.IsTrue(window.IsVisible);
+                    await ShellHost.UntilAsync(() => body.IsEffectivelyEnabled && status.Text?.Contains("retry closing") == true);
+                    Assert.AreEqual("first edit", body.Text);
+                }
+                finally { gate.Release(); }
+
+                body.Text = "after timeout";
+                window.Close();
+                await ShellHost.UntilAsync(() => !window.IsVisible);
+                exit();
+                await using var reopened = await fixture.OpenAppAsync();
+                Assert.AreEqual("after timeout", (await reopened.ListDraftsAsync(account)).Single().BodyText);
+                Assert.IsEmpty(await reopened.ListOutboxAsync(account));
+            }
+            finally { if (window.IsVisible) window.Close(); }
+        });
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task A_failed_refresh_after_queueing_cannot_resend_or_restore_the_editor(bool retry) =>
+        await ShellHost.RunAsync(async () =>
+        {
+            using var fixture = new DesktopAppFixture();
+            await using var app = await fixture.OpenAppAsync();
+            var account = (await app.AddManualAccountAsync(Login("alpha"))).Id;
+            var compose = new ComposeOutboxShell(app);
+            var view = new MailShellView(new BrowseShell(app), compose);
+            var window = ShellHost.Show(view);
+            try
+            {
+                await compose.RememberLastFromAsync(account);
+                await view.InitializeBrowseAsync();
+                Click(view.FindControl<Button>("ComposeButton")!);
+                var pane = view.FindControl<Control>("ComposeSurface")!;
+                await ShellHost.UntilAsync(() => pane.IsVisible && pane.IsEnabled);
+                view.FindControl<TextBox>("ComposeToBox")!.Text = "to@example.invalid";
+                view.FindControl<TextBox>("ComposeSubjectBox")!.Text = "title";
+                var body = view.FindControl<TextBox>("ComposeBodyBox")!;
+                body.Text = "queue once";
+                var send = view.FindControl<Button>("SendDraftButton")!;
+                var exit = BindClosing(app, view, window);
+
+                // Let the insert commit, but make the subsequent list read fail enum conversion.
+                using var db = new SqliteConnection(new SqliteConnectionStringBuilder
+                {
+                    DataSource = Path.Combine(fixture.AppDataDirectory, "mailtide.db"), Pooling = false,
+                }.ToString());
+                db.Open();
+                using var command = db.CreateCommand();
+                command.CommandText = """
+                    CREATE TRIGGER fail_refresh AFTER INSERT ON OutboxItems BEGIN
+                        UPDATE OutboxItems SET State='Unreadable' WHERE Id=NEW.Id;
+                    END;
+                    """;
+                command.ExecuteNonQuery();
+                Click(send);
+                await ShellHost.UntilAsync(() => pane.IsEnabled);
+                var status = view.FindControl<TextBlock>("AccountActionStatus")!.Text;
+                command.CommandText = "DROP TRIGGER fail_refresh; UPDATE OutboxItems SET State='Queued' WHERE State='Unreadable';";
+                Assert.AreEqual(1, command.ExecuteNonQuery());
+                Assert.IsEmpty(await app.ListDraftsAsync(account));
+                Assert.HasCount(1, await app.ListOutboxAsync(account));
+                var couldResend = send.IsEffectivelyVisible && send.IsEffectivelyEnabled;
+                if (retry && couldResend)
+                {
+                    Click(send);
+                    await ShellHost.UntilAsync(() => pane.IsEnabled);
+                }
+                window.Close();
+                await ShellHost.UntilAsync(() => !window.IsVisible);
+                exit();
+                await using var reopened = await fixture.OpenAppAsync();
+                Assert.HasCount(1, await reopened.ListOutboxAsync(account), status);
+                Assert.IsEmpty(await reopened.ListDraftsAsync(account), status);
+                Assert.IsEmpty(fixture.Smtp.Submitted);
+                Assert.IsFalse(couldResend);
+                Assert.IsTrue(string.IsNullOrEmpty(body.Text));
+                StringAssert.Contains(status!, "Queued in Outbox");
+                StringAssert.Contains(status!, "refresh");
+            }
+            finally { if (window.IsVisible) window.Close(); }
+        });
 
     [TestMethod]
     [DataRow(true)]
@@ -66,6 +247,7 @@ public sealed class DesktopShutdownTests
                     gate.Release();
                 }
                 await saving;
+                await ShellHost.UntilAsync(() => !window.IsVisible);
                 exit();
                 await app.DisposeAsync();
                 await using var reopened = await fixture.OpenAppAsync();
@@ -105,6 +287,7 @@ public sealed class DesktopShutdownTests
                 view.FindControl<TextBox>("ComposeSubjectBox")!.Text = "Latest";
                 view.FindControl<TextBox>("ComposeBodyBox")!.Text = "The last keystroke";
                 window.Close();
+                await ShellHost.UntilAsync(() => !window.IsVisible);
                 exit();
                 await app.DisposeAsync();
                 await using var reopened = await fixture.OpenAppAsync();

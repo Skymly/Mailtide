@@ -849,13 +849,7 @@ public sealed partial class MailtideApp : IAsyncDisposable
                 return null;
             }
 
-            if (!string.IsNullOrWhiteSpace(record.BodyText))
-            {
-                return record.BodyText;
-            }
-
-            var stripped = HtmlText.Strip(record.BodyHtml);
-            return string.IsNullOrWhiteSpace(stripped) ? record.BodyText : stripped;
+            return BodyForDisplay(record.BodyText, record.BodyHtml);
         }
         finally
         {
@@ -897,38 +891,16 @@ public sealed partial class MailtideApp : IAsyncDisposable
             return html;
         }
 
+        List<AttachmentRecord> records;
         await _dbGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            var records = await _db.Attachments
-                .AsNoTracking()
+            records = await _db.Attachments.AsNoTracking()
                 .Where(a => a.AccountId == accountId && a.MessageId == messageId && a.ContentId != null)
-                .ToListAsync(cancellationToken)
-                .ConfigureAwait(false);
-            if (records.Count == 0)
-            {
-                return html;
-            }
-
-            var parts = new List<(string ContentId, string ContentType, byte[] Content)>();
-            foreach (var record in records)
-            {
-                var blobPath = StoredBlobPath(accountId, record.BlobRelativePath);
-                if (!File.Exists(blobPath) || string.IsNullOrWhiteSpace(record.ContentId))
-                {
-                    continue;
-                }
-
-                var bytes = await File.ReadAllBytesAsync(blobPath, cancellationToken).ConfigureAwait(false);
-                parts.Add((record.ContentId, record.ContentType, bytes));
-            }
-
-            return HtmlCidInliner.Inline(html, parts);
+                .ToListAsync(cancellationToken).ConfigureAwait(false);
         }
-        finally
-        {
-            _dbGate.Release();
-        }
+        finally { _dbGate.Release(); }
+        return await InlineAsync(html, records, cancellationToken).ConfigureAwait(false);
     }
 
     public async Task MarkMailboxReadAsync(
@@ -1004,17 +976,7 @@ public sealed partial class MailtideApp : IAsyncDisposable
                 .ToListAsync(cancellationToken)
                 .ConfigureAwait(false);
 
-            return records
-                .Select(a => new AttachmentInfo(
-                    a.Id,
-                    a.MessageId,
-                    a.AccountId,
-                    a.FileName,
-                    a.ContentType)
-                {
-                    ContentOmitted = a.ContentOmitted,
-                })
-                .ToList();
+            return records.Select(Attachment).ToList();
         }
         finally
         {
@@ -1037,7 +999,7 @@ public sealed partial class MailtideApp : IAsyncDisposable
                     cancellationToken)
                 .ConfigureAwait(false);
 
-            if (record is null)
+            if (record is null || record.ContentOmitted)
             {
                 return null;
             }

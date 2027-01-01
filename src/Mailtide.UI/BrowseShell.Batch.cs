@@ -5,21 +5,37 @@ namespace Mailtide.UI;
 
 public enum BatchAction { Read, Unread, Star, Unstar, Archive }
 
-public sealed record BatchResult(int Succeeded, int Failed, int Pending, int Cancelled, int Unconfirmed);
+public sealed record BatchResult(int Succeeded, int Failed, int Pending, int Cancelled, int Unconfirmed)
+{
+    public int Skipped { get; init; }
+
+    internal string Summary(bool revoked = false) =>
+        $"{Succeeded} succeeded · {Failed} failed · {Pending} pending sync"
+        + (Skipped > 0 ? $" · {Skipped} " + (revoked ? "skipped" : "no longer match") : "")
+        + (Cancelled > 0 ? $" · {Cancelled} cancelled" : "")
+        + (Unconfirmed > 0 ? $" · {Unconfirmed} unconfirmed. Sync and check both mailboxes." : "")
+        + (Failed > 0 ? ". Check the connection and sync before retrying." : "");
+}
 
 public sealed partial class BrowseShell
 {
     // The list's current row and the reading pane remain independent of this set.
     // Freeze actual Message IDs on selection. A new reply must never silently join a batch.
-    private sealed class Batch(Guid accountId, Guid mailboxId)
+    private sealed class Batch(MailboxInfo source, string query, SavedSearch? saved)
     {
-        public Guid AccountId { get; } = accountId;
-        public Guid MailboxId { get; } = mailboxId;
+        public MailboxInfo Source { get; } = source;
+        public string Query { get; } = query;
+        public SavedSearch? Saved { get; } = saved;
+        public MailboxInfo? Archive { get; set; }
+        public Guid AccountId => Source.AccountId;
+        public Guid MailboxId => Source.Id;
         public HashSet<Guid> Messages { get; } = [];
         public HashSet<Guid> Threads { get; } = [];
+        public int Excluded { get; set; }
+        public string? SingleSubject { get; set; }
         // An optimistic edit may move the failed Message out of a filtered
         // listing. Only its explicit Retry command may address a hidden row.
-        public HashSet<Guid> Rejected { get; set; } = [];
+        public Dictionary<Guid, Guid> Rejected { get; set; } = [];
         public BatchAction? Retry { get; set; }
         public BatchResult? Result { get; set; }
         public CancellationTokenSource? Running { get; set; }
@@ -31,10 +47,24 @@ public sealed partial class BrowseShell
     public bool BatchRunning => _batch?.Running is not null;
     public BatchResult? LastBatchResult => _batch?.Result;
     public int BatchMessageCount => _batch?.Messages.Count ?? 0;
+    internal string? BatchSelectionNotice
+    {
+        get
+        {
+            if (_batch is not { Excluded: > 0 } batch) return null;
+            var count = batch.Excluded == 1 ? "1 other match excluded" : $"{batch.Excluded} other matches excluded";
+            if (batch.Messages.Count != 1) return count;
+            var subject = MailShellFormatting.Subject(batch.SingleSubject).ReplaceLineEndings(" ");
+            if (subject.Length > 36)
+                subject = subject[..(char.IsHighSurrogate(subject[35]) ? 35 : 36)] + "…";
+            return $"Selected “{subject}”\n{count}";
+        }
+    }
+
     public int BatchThreadCount => _batch?.Threads.Count ?? 0;
     public bool IsBatchSelected(Guid threadId) => _batch?.Threads.Contains(threadId) == true;
     public int BatchRetryCount => _batch is { Retry: not null } batch
-        ? batch.Messages.Count + batch.Rejected.Count(id => !batch.Messages.Contains(id)) : 0;
+        ? batch.Messages.Count + batch.Rejected.Keys.Count(id => !batch.Messages.Contains(id)) : 0;
     public BatchAction? RetryAction => BatchRetryCount > 0 ? _batch?.Retry : null;
 
     public bool CanBeginBatch => !ShowingUnifiedInbox && !ShowingOutbox
@@ -56,7 +86,7 @@ public sealed partial class BrowseShell
         lock (_listingGate)
         {
             if (!CanBeginBatch) return false;
-            _batch ??= new Batch(SelectedAccountId!.Value, SelectedMailboxId!.Value);
+            _batch ??= new Batch(ObservedMailbox(SelectedAccountId!.Value, SelectedMailboxId!.Value), BatchQuery, ActiveSavedSearch);
             return true;
         }
     }
@@ -83,6 +113,7 @@ public sealed partial class BrowseShell
             var selected = latestIds.ToHashSet();
             if (batch.Threads.SetEquals(selected)) return;
             batch.Retry = null;
+            batch.Archive = null;
             batch.Result = null;
             batch.Rejected = [];
             foreach (var thread in Threads)
@@ -113,30 +144,61 @@ public sealed partial class BrowseShell
         if (_batch is not { } batch) return;
         batch.Threads.Clear();
         var remaining = new HashSet<Guid>();
+        batch.Excluded = 0;
+        batch.SingleSubject = null;
         foreach (var thread in Threads)
         {
+            var selected = 0;
+            var matches = 0;
             foreach (var message in thread.Messages)
             {
-                if (!batch.Messages.Contains(message.Id) || !InBatchScope(batch, message)) continue;
-                batch.Threads.Add(thread.Latest.Id);
+                if (!InBatchScope(batch, message)) continue;
+                ++matches;
+                if (!batch.Messages.Contains(message.Id)) continue;
+                ++selected;
                 remaining.Add(message.Id);
+                batch.SingleSubject = message.Subject;
             }
+            if (selected == 0) continue;
+            batch.Threads.Add(thread.Latest.Id);
+            batch.Excluded += matches - selected;
         }
         batch.Messages.IntersectWith(remaining);
     }
 
     private async Task RefreshRejectedBatchAsync(CancellationToken cancellationToken)
     {
+        bool Current(MailboxInfo observed) => AllMailboxes.Any(m => m.Id == observed.Id
+            && m.AccountId == observed.AccountId && m.Path == observed.Path
+            && m.Role == observed.Role && m.UidValidity == observed.UidValidity);
+        lock (_listingGate)
+        {
+            if (_batch is not { } current) return;
+            if (!Current(current.Source))
+            {
+                EndBatch();
+                return;
+            }
+            if (current.Archive != null && !Current(current.Archive))
+            {
+                current.Messages.Clear();
+                current.Threads.Clear();
+                current.Rejected.Clear();
+                current.Archive = null;
+                current.Retry = null;
+            }
+        }
         if (_batch is not { Running: null, Rejected.Count: > 0, Retry: { } action } batch) return;
         var failed = batch.Rejected;
-        var active = await _app.GetFailedFlagIdsAsync(batch.AccountId, cancellationToken,
-            action is BatchAction.Star or BatchAction.Unstar, batch.MailboxId, action is BatchAction.Star or BatchAction.Read)
-            .ConfigureAwait(false);
+        var changes = await _app.ListMatchingFlagsAsync(batch.AccountId, batch.MailboxId,
+            action is BatchAction.Star or BatchAction.Unstar, action is BatchAction.Star or BatchAction.Read,
+            cancellationToken).ConfigureAwait(false);
         lock (_listingGate)
         {
             if (_batch != batch || batch.Running is not null || failed != batch.Rejected) return;
-            batch.Messages.ExceptWith(failed.Where(id => !active.Contains(id)));
-            batch.Rejected = failed.Where(active.Contains).ToHashSet();
+            batch.Rejected = changes.Where(x => x.Rejected && failed.GetValueOrDefault(x.MessageId) == x.Generation)
+                .ToDictionary(x => x.MessageId, x => x.Generation);
+            batch.Messages.ExceptWith(failed.Keys.Except(batch.Rejected.Keys));
             ReconcileBatch();
         }
     }
@@ -151,8 +213,8 @@ public sealed partial class BrowseShell
     {
         Batch batch;
         Guid[] ids;
-        HashSet<Guid> rejected;
-        Guid? archive;
+        Dictionary<Guid, Guid> rejected;
+        MailboxInfo? archive;
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         lock (_listingGate)
         {
@@ -163,9 +225,10 @@ public sealed partial class BrowseShell
             batch = selected;
             batch.Running = stop;
             batch.Result = null;
-            archive = ArchiveTarget?.Id;
+            archive = action == BatchAction.Archive ? batch.Archive ?? ArchiveTarget : null;
+            batch.Archive = archive;
             rejected = retry ? batch.Rejected : [];
-            ids = batch.Messages.Union(rejected).ToArray();
+            ids = batch.Messages.Union(rejected.Keys).ToArray();
         }
 
         try
@@ -190,19 +253,15 @@ public sealed partial class BrowseShell
         }
     }
 
-    private async Task<(BatchResult Result, HashSet<Guid> Retry, HashSet<Guid> Rejected)> ExecuteBatchAsync(
-        Batch batch, Guid[] ids, HashSet<Guid> previousFailures, Guid? archive, BatchAction action, CancellationToken token)
+    private async Task<(BatchResult Result, HashSet<Guid> Retry, Dictionary<Guid, Guid> Rejected)> ExecuteBatchAsync(
+        Batch batch, Guid[] ids, Dictionary<Guid, Guid> previousFailures, MailboxInfo? archive, BatchAction action, CancellationToken token)
     {
         var star = action is BatchAction.Star or BatchAction.Unstar;
         var value = action is BatchAction.Read or BatchAction.Star;
-        if (previousFailures.Count != 0)
-        {
-            var active = await _app.GetFailedFlagIdsAsync(batch.AccountId,
-                star: star, mailboxId: batch.MailboxId, value: value).ConfigureAwait(false);
-            ids = ids.Where(id => !previousFailures.Contains(id) || active.Contains(id)).ToArray();
-        }
         var retry = new HashSet<Guid>(ids);
-        HashSet<Guid> rejectedIds = [];
+        Dictionary<Guid, Guid> submitted = [];
+        Dictionary<Guid, Guid> rejectedIds = [];
+        var skipped = 0;
         var uncertain = 0;
         var failed = 0;
         var pending = 0;
@@ -216,16 +275,28 @@ public sealed partial class BrowseShell
                 token.ThrowIfCancellationRequested();
                 if (action == BatchAction.Archive)
                 {
-                    await _app.ArchiveMessageFromMailboxAsync(
-                        batch.AccountId, batch.MailboxId, id, archive!.Value, token).ConfigureAwait(false);
+                    if (!await _app.ArchiveMatchingMessageAsync(batch.Source, id, archive!, batch.Query, token, batch.Saved)
+                            .ConfigureAwait(false))
+                        ++skipped;
                 }
                 else
                 {
-                    await _app.MarkInMailboxAsync(batch.AccountId, batch.MailboxId, id, star, value,
-                        token, queueOnly, rejectedOnly: previousFailures.Contains(id)).ConfigureAwait(false);
+                    var generation = await _app.MarkMatchingMessageAsync(batch.Source, id, batch.Query,
+                        star, value, token, queueOnly, previousFailures.TryGetValue(id, out var prior) ? prior : null, batch.Saved)
+                        .ConfigureAwait(false);
+                    if (!generation.HasValue) ++skipped;
+                    else if (generation != Guid.Empty) submitted[id] = generation.Value;
                     queueOnly = _app.GetAccountStatus(batch.AccountId).State == AccountSyncState.Error;
                 }
                 retry.Remove(id);
+            }
+            catch (SavedSearchUnavailableException)
+            {
+                // Already submitted changes remain real. Never carry the
+                // remaining selection or retries into another revision.
+                skipped += ids.Length - i;
+                retry.Clear();
+                break;
             }
             catch (MoveUnconfirmedException)
             {
@@ -254,27 +325,31 @@ public sealed partial class BrowseShell
 
         if (action != BatchAction.Archive)
         {
-            var queued = await _app.GetPendingFlagIdsAsync(batch.AccountId, star: star).ConfigureAwait(false);
-            var rejected = await _app.GetFailedFlagIdsAsync(batch.AccountId,
-                star: star, mailboxId: batch.MailboxId, value: value).ConfigureAwait(false);
-            rejectedIds = ids.Where(rejected.Contains).ToHashSet();
-            foreach (var id in ids)
+            var changes = await _app.ListMatchingFlagsAsync(batch.AccountId, batch.MailboxId, star, value)
+                .ConfigureAwait(false);
+            foreach (var change in changes)
             {
-                if (retry.Contains(id)) continue;
-                if (rejected.Contains(id))
+                var id = change.MessageId;
+                if (retry.Contains(id))
                 {
+                    // Preserve hidden, explicitly rejected rows in a cancelled tail.
+                    if (change.Rejected && previousFailures.GetValueOrDefault(id) == change.Generation)
+                        rejectedIds[id] = change.Generation;
+                    continue;
+                }
+                if (submitted.GetValueOrDefault(id) != change.Generation) continue;
+                if (change.Rejected)
+                {
+                    rejectedIds[id] = change.Generation;
                     retry.Add(id);
                     ++failed;
                 }
-                else if (queued.Contains(id))
-                {
-                    ++pending;
-                }
+                else ++pending;
             }
         }
 
-        var succeeded = ids.Length - failed - pending - cancelled - uncertain;
-        return (new BatchResult(succeeded, failed, pending, cancelled, uncertain), retry, rejectedIds);
+        var succeeded = ids.Length - failed - pending - cancelled - uncertain - skipped;
+        return (new BatchResult(succeeded, failed, pending, cancelled, uncertain) { Skipped = skipped }, retry, rejectedIds);
     }
 
     private static bool IsConnectionFailure(Exception error)

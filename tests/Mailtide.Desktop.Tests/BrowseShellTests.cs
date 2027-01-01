@@ -3310,7 +3310,14 @@ public sealed class BrowseShellTests
     }
 
     [TestMethod]
-    public async Task BrowseShell_Search_hit_Trash_moves_the_whole_Thread()
+    public async Task BrowseShell_Search_hit_Trash_moves_the_whole_Thread() =>
+        await TrashSearchResultsAsync("subject:Root", all: true);
+
+    [TestMethod]
+    public async Task BrowseShell_Search_hit_Trash_preserves_a_nonmatching_parent() =>
+        await TrashSearchResultsAsync("secret-reply", all: false);
+
+    private static async Task TrashSearchResultsAsync(string query, bool all)
     {
         using var fixture = new DesktopAppFixture();
         fixture.Imap.SeedMailboxes(
@@ -3348,15 +3355,30 @@ public sealed class BrowseShellTests
         var shell = new BrowseShell(app);
         await shell.SelectAccountAsync(account.Id);
         await shell.SelectMailboxAsync(inbox.Id);
-        await shell.SearchAsync("secret-reply");
-        var hit = shell.Messages.Single();
+        var original = await app.ListMessagesAsync(account.Id, inbox.Id);
+        var parent = original.Single(m => m.RemoteId == "m-1");
+        var reply = original.Single(m => m.RemoteId == "m-2");
+        await shell.SearchAsync(query);
+        Assert.HasCount(all ? 2 : 1, shell.Messages);
+        var hit = shell.Messages.Single(m => m.Id == reply.Id);
         await shell.OpenSearchHitAsync(hit.Id);
         await shell.MoveSelectedToTrashAsync();
 
-        Assert.AreEqual("secret-reply", shell.SearchQuery);
+        Assert.AreEqual(query, shell.SearchQuery);
         Assert.IsEmpty(shell.Messages);
-        Assert.IsEmpty(await app.ListMessagesAsync(account.Id, inbox.Id));
-        Assert.HasCount(2, await app.ListMessagesAsync(account.Id, trash.Id));
+        var left = await app.ListMessagesAsync(account.Id, inbox.Id);
+        var moved = await app.ListMessagesAsync(account.Id, trash.Id);
+        if (all)
+        {
+            Assert.IsEmpty(left);
+            Assert.HasCount(2, moved);
+            CollectionAssert.AreEquivalent(new[] { parent.Id, reply.Id }, moved.Select(m => m.Id).ToArray());
+        }
+        else
+        {
+            Assert.AreEqual(parent.Id, left.Single().Id);
+            Assert.AreEqual(reply.Id, moved.Single().Id);
+        }
     }
 
     [TestMethod]

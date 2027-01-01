@@ -13,6 +13,7 @@
               Margin="0,0,0,4"
               CornerRadius="6"
               Background="Transparent"
+              Loaded="OnContextMenuOwnerLoaded"
               Classes="conversationCard"
               Classes.selected="{Binding IsSelected}"
               Tapped="OnConversationCardTapped">
@@ -72,7 +73,7 @@
                        Opacity="0.7"
                        FontSize="12" />
             <TextBlock Text="Remote images blocked."
-                       IsVisible="{Binding ShowRemoteImagesCaption}"
+                       IsVisible="{Binding ShowBlockedCaption}"
                        Opacity="0.7"
                        FontSize="12"
                        Margin="0,6,0,0" />
@@ -214,7 +215,7 @@
             </TreeView.Styles>
             <TreeView.ItemTemplate>
               <TreeDataTemplate DataType="local:ShellNavItem" ItemsSource="{Binding Children}">
-                <DockPanel>
+                <DockPanel Loaded="OnContextMenuOwnerLoaded">
                   <DockPanel.ContextMenu>
                     <ContextMenu Opening="OnNavContextMenuOpening">
                       <MenuItem Header="Edit Account" Click="OnEditAccountClick" />
@@ -345,12 +346,22 @@
                         Padding="8,4"
                         Click="OnUnreadFilterClick" />
               </WrapPanel>
-              <Grid>
-                <TextBox Name="MessageSearchBox"
+              <Grid ColumnDefinitions="*,Auto" RowDefinitions="Auto,Auto">
+                <TextBox Name="MessageSearchBox" AutomationProperties.Name="Search messages"
                          PlaceholderText="Search messages"
                          ToolTip.Tip="Search by text or use from:  to:  in:  filename:  larger:  msgid:"
                          GotFocus="OnMessageSearchGotFocus"
                          KeyDown="OnMessageSearchKeyDown" />
+                <Button Name="SavedSearchButton" Grid.Column="1" Content="Saved" Margin="5,0,0,0" Padding="9,5"
+                        AutomationProperties.Name="Saved searches" ToolTip.Tip="Save a search or run a saved search"
+                        Click="OnSavedSearchClick" />
+                <DockPanel Grid.Row="1" Grid.ColumnSpan="2" Name="SavedScope" Margin="0,5,0,2" IsVisible="False">
+                  <Button Name="LeaveSavedSearch" DockPanel.Dock="Right" Margin="6,0,0,0" Padding="8,4"
+                          Content="Back" AutomationProperties.Name="Return to the previous list"
+                          Click="OnLeaveSavedSearch" />
+                  <TextBlock Name="SavedScopeText" VerticalAlignment="Center" TextWrapping="Wrap" FontSize="12"
+                             MaxLines="3" TextTrimming="CharacterEllipsis" AutomationProperties.LiveSetting="Polite" />
+                </DockPanel>
                 <Popup Name="SearchHistoryPopup"
                        Placement="Bottom"
                        IsLightDismissEnabled="True">
@@ -428,7 +439,7 @@
                             <TextBlock Text="{Binding AccountBadge}" FontSize="11" />
                           </Border>
                         </StackPanel>
-                        <TextBlock Text="{Binding Subject}"
+                        <TextBlock Text="{Binding DisplaySubject}"
                                    TextTrimming="CharacterEllipsis"
                                    FontSize="12"
                                    ToolTip.Tip="{Binding Subject}" />
@@ -527,8 +538,7 @@
                      DockPanel.Dock="Top"
                      Height="36"
                      Margin="0,0,0,8"
-                     Tapped="OnThreadAttachmentTapped"
-                     KeyDown="OnThreadAttachmentKeyDown">
+                     Tapped="OnThreadAttachmentTapped">
               <ListBox.ContextMenu>
                 <ContextMenu>
                   <MenuItem Header="Open" Click="OnOpenAttachmentClick" />
@@ -543,8 +553,14 @@
               </ListBox.ItemsPanel>
               <ListBox.ItemTemplate>
                 <DataTemplate x:DataType="core:AttachmentInfo">
-                  <Border Background="{DynamicResource SystemControlBackgroundChromeMediumLowBrush}" CornerRadius="4" Padding="8,4">
-                    <TextBlock Text="{Binding ListLabel}" FontSize="12" />
+                  <Border Background="{DynamicResource SystemControlBackgroundChromeMediumLowBrush}" CornerRadius="4"
+                          Padding="8,4" MaxWidth="284" ToolTip.Tip="{Binding ListLabel}"
+                          AutomationProperties.Name="{Binding ListLabel}">
+                    <DockPanel>
+                      <TextBlock DockPanel.Dock="Left" IsVisible="{Binding ContentOmitted}"
+                                 Text="Omitted · " FontWeight="SemiBold" FontSize="12" />
+                      <TextBlock Text="{Binding FileName}" FontSize="12" TextTrimming="CharacterEllipsis" />
+                    </DockPanel>
                   </Border>
                 </DataTemplate>
               </ListBox.ItemTemplate>
@@ -562,6 +578,7 @@
                 <ContentControl Name="SelectedConversationHost"
                                 ContentTemplate="{StaticResource ConversationCardTemplate}" />
                 <TextBlock Name="BodyUnavailableText"
+                           TextWrapping="Wrap"
                            IsVisible="False"
                            Opacity="0.7"
                            Margin="0,12,0,0"
@@ -573,7 +590,13 @@
                         Margin="0,8,0,0"
                         IsVisible="False"
                         Click="OnRetryBodyClick" />
-                <NativeWebView Name="MessageHtmlView"
+                <DockPanel Name="RemoteImagePanel" IsVisible="False" Margin="0,8,0,0">
+                <Button Name="LoadImagesButton" DockPanel.Dock="Right" Content="Load images once"
+                        Margin="8,0,0,0" Padding="8,4" VerticalAlignment="Center"
+                        Click="OnLoadImagesClick" />
+                <TextBlock Name="RemoteImageNotice" VerticalAlignment="Center" TextWrapping="Wrap" FontSize="12" />
+              </DockPanel>
+              <NativeWebView Name="MessageHtmlView"
                                MinHeight="180"
                                Margin="0,12,0,0"
                                NavigationStarted="OnMessageHtmlNavigationStarted"
@@ -628,6 +651,7 @@
           <DockPanel Name="OutboxSurface" IsVisible="False">
             <DockPanel DockPanel.Dock="Top" Margin="0,0,0,8">
               <Button Name="OutboxMoreButton"
+                      AutomationProperties.Name="More delivery options"
                       DockPanel.Dock="Right"
                       Content="..."
                       Padding="10,4"
@@ -637,20 +661,26 @@
                 </Button.Flyout>
               </Button>
               <StackPanel>
-                <TextBlock Name="OutboxSubjectText"
-                           FontSize="18"
-                           FontWeight="SemiBold"
-                           TextWrapping="Wrap" />
-                <TextBlock Name="OutboxToText"
-                           Opacity="0.7"
-                           Margin="0,8,0,0"
-                           TextWrapping="Wrap" />
+                <ScrollViewer Name="OutboxSubjectScroll" MaxHeight="72"
+                              AutomationProperties.Name="Message subject">
+                  <TextBlock Name="OutboxSubjectText"
+                             FontSize="18"
+                             FontWeight="SemiBold"
+                             TextWrapping="Wrap" />
+                </ScrollViewer>
+                <ScrollViewer Name="OutboxRecipientScroll" MaxHeight="104"
+                              AutomationProperties.Name="Sender and recipients">
+                  <TextBlock Name="OutboxToText"
+                             Opacity="0.8"
+                             Margin="0,8,0,0"
+                             TextWrapping="Wrap" />
+                </ScrollViewer>
               </StackPanel>
             </DockPanel>
             <TextBlock Name="OutboxStateText"
                        DockPanel.Dock="Top"
                        TextWrapping="Wrap"
-                       Opacity="0.7"
+                       FontWeight="SemiBold"
                        Margin="0,8,0,0" />
             <TextBlock Name="OutboxErrorText"
                        DockPanel.Dock="Top"
@@ -661,20 +691,29 @@
               <Button Content="I verified receipt…" Margin="0,8,8,0" Click="OnConfirmReceiptClick" />
               <Button Content="Send again…" Margin="0,8,0,0" Click="OnRequeueUnconfirmedClick" />
             </WrapPanel>
+            <Button Name="FinishOutboxCleanupButton"
+                    DockPanel.Dock="Top"
+                    Content="Finish local cleanup"
+                    IsVisible="False"
+                    Margin="0,8,0,0"
+                    Click="OnFinishOutboxCleanupClick" />
             <Button Name="EditFailedOutboxButton"
                     DockPanel.Dock="Top"
                     Content="Edit in Drafts"
                     IsVisible="False"
                     Margin="0,8,0,0"
                     Click="OnEditFailedOutboxClick" />
-            <ScrollViewer DockPanel.Dock="Top" MaxHeight="128">
+            <TextBlock Text="Delivery history" DockPanel.Dock="Top"
+                       Margin="0,14,0,0" FontWeight="SemiBold" />
+            <ScrollViewer Name="OutboxTimelineScroll" DockPanel.Dock="Top" MaxHeight="128"
+                          AutomationProperties.Name="Delivery history">
               <TextBlock Name="OutboxTimelineText"
                          Opacity="0.7"
                          FontSize="12"
                          TextWrapping="Wrap"
                          Margin="0,8,0,0" />
             </ScrollViewer>
-            <ScrollViewer>
+            <ScrollViewer Name="OutboxBodyScroll">
               <TextBox Name="OutboxBodyBox"
                        IsReadOnly="True"
                        AcceptsReturn="True"
@@ -686,6 +725,36 @@
 
           <DockPanel Name="ComposeSurface" IsVisible="False"
                      DragDrop.AllowDrop="True">
+            <Border Name="DraftAttachmentIssue" DockPanel.Dock="Top" IsVisible="False"
+                    Background="{DynamicResource SystemControlHighlightListAccentLowBrush}"
+                    Padding="10,8" CornerRadius="5" Margin="0,0,0,8">
+              <StackPanel Spacing="4">
+                <TextBlock Text="Could not add all files. Check the list and try again before sending."
+                           AutomationProperties.LiveSetting="Assertive" TextWrapping="Wrap" />
+                <Button Name="ConfirmAttachmentListButton" Content="Use only the listed files"
+                        Click="OnConfirmAttachmentListClick" />
+              </StackPanel>
+            </Border>
+            <Border Name="DraftConflictBar" DockPanel.Dock="Top" IsVisible="False"
+                    Background="{DynamicResource SystemControlHighlightListAccentLowBrush}"
+                    Padding="10,8" CornerRadius="5" Margin="0,0,0,8">
+              <StackPanel Spacing="4">
+                <TextBlock Name="DraftConflictText" FontWeight="SemiBold" TextWrapping="Wrap"
+                           AutomationProperties.LiveSetting="Assertive" />
+                <TextBlock Name="DraftConflictPreview" TextWrapping="Wrap" MaxLines="3"
+                           TextTrimming="CharacterEllipsis" />
+                <WrapPanel>
+                  <Button Name="ContinueDraftButton" Content="Keep editing" Margin="0,4,6,0"
+                          Click="OnContinueDraftClick" />
+                  <Button Name="ReloadDraftButton" Content="Reload…" Margin="0,4,6,0"
+                          Click="OnReloadDraftClick" />
+                  <Button Name="SaveDraftCopyButton" Content="Save as new draft" Margin="0,4,6,0"
+                          Click="OnSaveDraftCopyClick" />
+                  <Button Name="ReselectDraftFileButton" Content="Reselect original…" Margin="0,4,6,0"
+                          IsVisible="False" Click="OnReselectDraftFileClick" />
+                </WrapPanel>
+              </StackPanel>
+            </Border>
             <DockPanel DockPanel.Dock="Top" Margin="0,0,0,8">
               <TextBlock Name="ComposeAccountText"
                          DockPanel.Dock="Top"
@@ -794,6 +863,9 @@
               </StackPanel>
             </ScrollViewer>
           </DockPanel>
+          <Button Name="CancelDraftCopyButton" Content="Cancel saving copy"
+                  HorizontalAlignment="Center" VerticalAlignment="Center"
+                  IsVisible="False" Click="OnCancelDraftCopyClick" />
         </Grid>
       </Grid>
     </Grid>

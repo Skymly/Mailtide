@@ -43,10 +43,13 @@ internal sealed class FakeSecureStorage : ISecureStorage
         return Task.CompletedTask;
     }
 
-    public Task<string?> RetrieveSecretAsync(string key, CancellationToken cancellationToken = default)
+    public Func<string, CancellationToken, Task>? BeforeRead { get; set; }
+
+    public async Task<string?> RetrieveSecretAsync(string key, CancellationToken cancellationToken = default)
     {
+        if (BeforeRead is { } before) await before(key, cancellationToken).ConfigureAwait(false);
         _secrets.TryGetValue(key, out var secret);
-        return Task.FromResult<string?>(secret);
+        return secret;
     }
 
     public Task DeleteSecretAsync(string key, CancellationToken cancellationToken = default)
@@ -68,6 +71,7 @@ internal sealed class FakeImapClientFactory : IImapClientFactory
 
     public TaskCompletionSource? BlockConnectUntil { get; set; }
 
+    private int _nextMove;
     public Func<string, CancellationToken, Task<string?>>? MoveHook { get; set; }
 
     public Func<string, CancellationToken, Task>? SeenHook { get; set; }
@@ -199,8 +203,21 @@ internal sealed class FakeImapClientFactory : IImapClientFactory
             string sourceMailboxPath,
             string destinationMailboxPath,
             string remoteId,
-            CancellationToken cancellationToken = default) =>
-            _factory.MoveHook?.Invoke(remoteId, cancellationToken) ?? Task.FromResult<string?>(null);
+            CancellationToken cancellationToken = default)
+        {
+            if (_factory.MoveHook is { } hook) return hook(remoteId, cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
+            var source = _factory._messagesByPath[sourceMailboxPath];
+            var message = source.Single(m => m.RemoteId == remoteId);
+            if (!_factory._messagesByPath.TryGetValue(destinationMailboxPath, out var destination))
+                _factory._messagesByPath[destinationMailboxPath] = destination = [];
+            string next;
+            do { next = $"transfer-{++_factory._nextMove}"; }
+            while (destination.Any(m => m.RemoteId == next));
+            source.Remove(message);
+            destination.Add(message with { RemoteId = next });
+            return Task.FromResult<string?>(next);
+        }
 
         public Task<string> CopyAsync(
             string sourceMailboxPath,

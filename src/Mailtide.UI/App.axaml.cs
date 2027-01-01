@@ -145,8 +145,13 @@ public partial class App : Application
             return;
         }
 
-        // A database or credential operation can still be in progress. Only
-        // snapshot controls here so the window can always close immediately.
+        if (_shell?.ProtectConflictingDraft(window) == true)
+        {
+            e.Cancel = true;
+            return;
+        }
+
+        // Never wait for a database or credential operation on the window thread.
         _exitState = new ExitState(WindowLayout.Encode(window.Position.X, window.Position.Y, window.Width,
             window.Height, window.WindowState == WindowState.Maximized), _shell?.CapturePaneLayout(),
             _shell?.CaptureUnsavedDraft());

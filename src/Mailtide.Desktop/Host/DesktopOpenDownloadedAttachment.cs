@@ -41,8 +41,8 @@ internal sealed class DesktopOpenDownloadedAttachment : IOpenDownloadedAttachmen
                 throw new OpenAttachmentException("Could not open the attachment.");
             }
 
-            path = Path.Combine(_tempDirectory, uniqueName);
-            await File.WriteAllBytesAsync(path, content.ToArray(), cancellationToken).ConfigureAwait(false);
+            path = await FileOutput.WriteNewAsync(Path.Combine(_tempDirectory, uniqueName),
+                (stream, token) => stream.WriteAsync(content, token).AsTask(), cancellationToken).ConfigureAwait(false);
             cancellationToken.ThrowIfCancellationRequested();
             _openPath(path);
             ScheduleBestEffortCleanup(path);

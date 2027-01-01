@@ -14,6 +14,40 @@ namespace Mailtide.Desktop.Tests;
 public sealed class OutboxInspectorTests
 {
     [TestMethod]
+    public async Task Retry_without_a_selected_row_does_not_queue_hidden_failures() =>
+        await ShellHost.RunAsync(async () =>
+        {
+            using var f = new DesktopAppFixture();
+            await using var app = await f.OpenAppAsync();
+            var id = (await app.AddManualAccountAsync(Account())).Id;
+            var draft = await app.SaveDraftAsync(id, new(["to@example.invalid"], "hidden", "body"));
+            await app.SendAsync(id, draft.Id);
+            f.Smtp.FailWith = new SmtpProtocolException("refused");
+            await app.SendNowAsync(id);
+            var browse = new BrowseShell(app);
+            await browse.ShowOutboxAsync(id);
+            var compose = new ComposeOutboxShell(app);
+            var view = new MailShellView(browse, compose);
+            var window = ShellHost.Show(view);
+            try
+            {
+                await view.InitializeBrowseAsync();
+                var rows = view.FindControl<ListBox>("ThreadsList")!;
+                Assert.AreEqual(OutboxItemState.Failed, compose.OutboxItems.Single().State);
+                rows.SelectedIndex = -1;
+                Assert.IsNull(rows.SelectedItem);
+                var retry = typeof(MailShellView).GetMethod("RetrySelectedOutboxAsync",
+                    BindingFlags.Instance | BindingFlags.NonPublic)!.CreateDelegate<Func<Task>>(view);
+                await retry();
+                Assert.AreEqual(OutboxItemState.Failed, (await app.ListOutboxAsync(id)).Single().State);
+                rows.SelectedIndex = 0;
+                await retry();
+                Assert.AreEqual(OutboxItemState.Queued, (await app.ListOutboxAsync(id)).Single().State);
+            }
+            finally { window.Close(); }
+        });
+
+    [TestMethod]
     [DataRow("recipient")]
     [DataRow("attachment")]
     public async Task Another_window_cannot_change_a_message_while_the_sender_confirms_it(string change) =>
@@ -271,6 +305,7 @@ public sealed class OutboxInspectorTests
         {
             "get_Name" => _name,
             "OpenReadAsync" => _open(),
+            "Dispose" => null,
             _ => throw new NotSupportedException(method.Name),
         };
     }

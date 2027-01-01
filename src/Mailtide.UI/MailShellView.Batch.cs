@@ -41,7 +41,7 @@ public partial class MailShellView
         }
     }
 
-    private void BindBatchSelection(IReadOnlyList<ThreadRow> rows, BrowseShell browse)
+    private void BindBatchSelection(IReadOnlyList<ThreadRow> rows, BrowseShell browse, Guid? reviewed = null)
     {
         ThreadsList.SelectionMode = browse.BatchActive
             ? SelectionMode.Multiple | SelectionMode.Toggle
@@ -57,7 +57,10 @@ public partial class MailShellView
         }
         else
         {
-            ThreadsList.SelectedItem = SelectThreadRow(rows, browse);
+            var pending = browse.ShowingOutbox && reviewed is not null
+                ? rows.FirstOrDefault(row => row.OutboxItem?.Id == reviewed)
+                : null;
+            ThreadsList.SelectedItem = pending ?? SelectThreadRow(rows, browse);
         }
         BindBatchCommands();
     }
@@ -93,7 +96,18 @@ public partial class MailShellView
             return true;
         }
 
-        if (!IsInside(ThreadsList, e.Source) && !ThreadsList.IsFocused) return false;
+        if (!IsInside(ThreadsList, e.Source) && !ThreadsList.IsFocused)
+        {
+            // Focus can be on the batch toolbar or in the reader. A shortcut
+            // for the retained single selection must not escape multiple mode.
+            if (browse.BatchActive && MailShellShortcuts.FromKey(e.Key, e.KeyModifiers, e.Source is TextBox, false)
+                is MailShellShortcut.Delete or MailShellShortcut.Move or MailShellShortcut.Flag or MailShellShortcut.MarkUnread)
+            {
+                e.Handled = true;
+                return true;
+            }
+            return false;
+        }
         if (!browse.BatchActive &&
             ((e.KeyModifiers == KeyModifiers.Control && e.Key is Key.A or Key.Space)
              || (e.KeyModifiers == KeyModifiers.Shift && e.Key is Key.Up or Key.Down)))
@@ -132,6 +146,8 @@ public partial class MailShellView
             : browse.SearchQuery.Length == 0 ? "All messages at selection time" : "Matching messages only";
         if (browse.BatchRetryCount > browse.BatchMessageCount)
             scope = $"Retry includes {browse.BatchRetryCount - browse.BatchMessageCount} hidden by this filter.";
+        if (browse.BatchSelectionNotice is { } notice)
+            scope += "\n" + notice;
         BatchCountText.Text = $"{threads} · {messages}\n{scope}";
         BatchCommands.IsEnabled = browse.BatchMessageCount != 0 && !browse.BatchRunning;
         BatchArchive.IsEnabled = browse.ArchiveUnavailableReason is null;
@@ -148,10 +164,7 @@ public partial class MailShellView
         }
         else if (browse.LastBatchResult is { } result)
         {
-            BatchStatus.Text = $"{result.Succeeded} succeeded · {result.Failed} failed · {result.Pending} pending sync"
-                + (result.Cancelled > 0 ? $" · {result.Cancelled} cancelled" : "")
-                + (result.Unconfirmed > 0 ? $" · {result.Unconfirmed} unconfirmed. Sync and check both mailboxes." : "")
-                + (result.Failed > 0 ? ". Check the connection and sync before retrying." : "");
+            BatchStatus.Text = result.Summary();
         }
     }
 

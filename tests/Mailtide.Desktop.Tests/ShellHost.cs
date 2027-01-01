@@ -1,3 +1,4 @@
+using System.Reflection;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Headless;
@@ -13,13 +14,18 @@ internal static class ShellHost
         .UseSkia()
         .UseHeadless(new AvaloniaHeadlessPlatformOptions { UseHeadlessDrawing = false });
 
-    public static async Task RunAsync(Func<Task> test)
+    public static async Task RunAsync(Func<Task> test, Type? appBuilder = null)
     {
-        var session = HeadlessUnitTestSession.StartNew(typeof(ShellHost));
+        await RunSessionAsync(HeadlessUnitTestSession.StartNew(appBuilder ?? typeof(ShellHost)), test);
+    }
+
+    internal static async Task RunSessionAsync(HeadlessUnitTestSession session, Func<Task> test)
+    {
         try
         {
             await session.Dispatch(async () =>
             {
+                BindDispatchWorker(session);
                 Application.Current!.Styles.Add(new FluentTheme { DensityStyle = DensityStyle.Compact });
                 await test();
                 return true;
@@ -30,6 +36,21 @@ internal static class ShellHost
             // Dispatch can complete inline on the session thread. Dispose joins that thread.
             await Task.Run(session.Dispose);
         }
+    }
+
+    // In Avalonia.Headless 12.1.1 StartNew passes a captured Task.Run result
+    // into the session from inside that same task. If the worker runs first,
+    // Dispose tries to join null. Restore the actual worker before the first
+    // await, never suppress disposal errors or substitute an already-done task.
+    private static void BindDispatchWorker(HeadlessUnitTestSession session)
+    {
+        var field = typeof(HeadlessUnitTestSession).GetField("_dispatchTask",
+            BindingFlags.Instance | BindingFlags.NonPublic);
+        if (field is null || field.GetValue(session) is not null) return;
+        var current = typeof(Task).GetProperty("InternalCurrent", BindingFlags.NonPublic | BindingFlags.Static);
+        if (current?.GetValue(null) is not Task worker || worker.Id != Task.CurrentId)
+            throw new InvalidOperationException("Cannot identify the Headless dispatch worker.");
+        field.SetValue(session, worker);
     }
 
     public static Window Show(MailShellView view, double scale = 1.0)

@@ -23,7 +23,7 @@ public sealed class AvaloniaConfirmAccountRemoval : IConfirmAccountRemoval
         string accountDisplayName,
         CancellationToken cancellationToken = default)
     {
-        var host = _hostFactory()
+        var host = _hostFactory() as Control
             ?? throw new InvalidOperationException("Unable to open Remove Account confirmation.");
 
         var tcs = new TaskCompletionSource<bool>();
@@ -67,7 +67,7 @@ public sealed class AvaloniaConfirmAccountRemoval : IConfirmAccountRemoval
         remove.Click += (_, _) => tcs.TrySetResult(true);
 
         return await AvaloniaOverlayDialog
-            .ShowAsync(host, content, tcs.Task.WaitAsync(cancellationToken))
+            .ShowAsync(host, content, tcs.Task.WaitAsync(cancellationToken), cancel, () => tcs.TrySetResult(false))
             .ConfigureAwait(true);
     }
 }

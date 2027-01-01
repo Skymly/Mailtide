@@ -1,4 +1,5 @@
 using Mailtide.Core;
+using Mailtide.Core.Imap;
 
 namespace Mailtide.UI;
 
@@ -312,7 +313,7 @@ public sealed partial class BrowseShell
         }
 
         var renamed = await _app
-            .RenameMailboxAsync(accountId, mailboxId, newName, cancellationToken)
+            .RenameMailboxAsync(ObservedMailbox(accountId, mailboxId), newName, cancellationToken)
             .ConfigureAwait(false);
         Mailboxes = await _app.ListMailboxesAsync(accountId, cancellationToken).ConfigureAwait(false);
         await RefreshAllMailboxesAsync(cancellationToken).ConfigureAwait(false);
@@ -332,7 +333,7 @@ public sealed partial class BrowseShell
         }
 
         await _app
-            .DeleteMailboxAsync(accountId, mailboxId, cancellationToken)
+            .DeleteMailboxAsync(ObservedMailbox(accountId, mailboxId), cancellationToken)
             .ConfigureAwait(false);
         BeginNavigation();
         SearchQuery = string.Empty;
@@ -517,14 +518,22 @@ public sealed partial class BrowseShell
         ?? FindLoadedMessage(SelectedMessageId)?.AccountId
         ?? Accounts.FirstOrDefault()?.Id;
 
-    public async Task SelectThreadAsync(Guid latestMessageId, CancellationToken cancellationToken = default)
+    public Task SelectThreadAsync(Guid latestMessageId, CancellationToken cancellationToken = default) =>
+        SelectThreadCoreAsync(latestMessageId, cancellationToken);
+
+    private async Task<bool> SelectThreadCoreAsync(Guid latestMessageId, CancellationToken cancellationToken,
+        bool loadAttachments = true)
     {
         var thread = Threads.FirstOrDefault(item => item.Latest.Id == latestMessageId)
             ?? throw new InvalidOperationException("Thread is not in the current list.");
         SetReadingThread(thread);
+        var revision = Volatile.Read(ref _readingVersion);
         await MarkListedMessagesReadAsync(cancellationToken).ConfigureAwait(false);
-        await LoadThreadAttachmentsAsync(cancellationToken).ConfigureAwait(false);
+        if (revision != Volatile.Read(ref _readingVersion)) return false;
+        if (loadAttachments) await LoadThreadAttachmentsAsync(cancellationToken).ConfigureAwait(false);
+        if (revision != Volatile.Read(ref _readingVersion)) return false;
         await RememberSelectedThreadAsync(cancellationToken).ConfigureAwait(false);
+        return revision == Volatile.Read(ref _readingVersion);
     }
 
     private void SetReadingThread(MessageThreadInfo thread)
@@ -600,7 +609,7 @@ public sealed partial class BrowseShell
         var target = Threads.FirstOrDefault(t => t.Latest.Id == latestMessageId);
         if (target is null) return;
         var openId = SearchOpenMessageId(target);
-        await SelectThreadAsync(latestMessageId, cancellationToken).ConfigureAwait(false);
+        if (!await SelectThreadCoreAsync(latestMessageId, cancellationToken, loadAttachments: false).ConfigureAwait(false)) return;
         if (CurrentThread()?.Messages.Any(m => m.Id == openId) != true) return;
         await SelectMessageAsync(openId, cancellationToken).ConfigureAwait(false);
         if (SelectedMessageId != openId) return;
@@ -615,45 +624,64 @@ public sealed partial class BrowseShell
         }
 
         var message = RequireLoadedMessage(messageId);
-
+        var revision = Volatile.Read(ref _readingVersion);
         await _app.FetchMessageBodyAsync(message.AccountId, messageId, cancellationToken).ConfigureAwait(false);
-        if (SelectedMessageId != messageId) return;
-        await SelectMessageAsync(messageId, cancellationToken).ConfigureAwait(false);
-        await RefreshConversationAsync(cancellationToken).ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
+        if (revision != Volatile.Read(ref _readingVersion) || SelectedMessageId != messageId) return;
+        var header = await _app.GetMessageInfoAsync(message.AccountId, messageId, cancellationToken).ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
+        if (revision != Volatile.Read(ref _readingVersion) || SelectedMessageId != messageId
+            || header is null || header.MailboxId != message.MailboxId || header.RemoteId != message.RemoteId) return;
+
+        lock (_listingGate)
+        {
+            ++_searchDataVersion;
+            if (_searchPending) _refreshOwed = true;
+        }
+        if (SearchQuery.Length != 0)
+        {
+            // The listing refresh reconciles membership and preserves the open
+            // reader even if the hit disappears. It does not reload that body.
+            await SearchCoreAsync(SearchQuery, refresh: true, cancellationToken).ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+            if (revision != Volatile.Read(ref _readingVersion) || SelectedMessageId != messageId
+                || FindLoadedMessage(messageId) is null) return;
+        }
+        else ApplyToListed([messageId], _ => header);
+        await SelectMessageCoreAsync(messageId, markRead: false, cancellationToken).ConfigureAwait(false);
+        if (SelectedMessageId == messageId) await RefreshConversationAsync(cancellationToken).ConfigureAwait(false);
     }
 
     public Task SelectMessageAsync(Guid messageId, CancellationToken cancellationToken = default) =>
         SelectMessageCoreAsync(messageId, markRead: true, cancellationToken);
 
+    private int _readingVersion;
+    internal int ReadingVersion => Volatile.Read(ref _readingVersion);
+
     private async Task SelectMessageCoreAsync(Guid messageId, bool markRead, CancellationToken cancellationToken)
     {
         var message = RequireLoadedMessage(messageId);
 
+        var revision = Interlocked.Increment(ref _readingVersion);
+        var contents = await _app.ReadConversationAsync([message], cancellationToken).ConfigureAwait(false);
+        var detail = contents.GetValueOrDefault((message.AccountId, messageId));
+        cancellationToken.ThrowIfCancellationRequested();
+        if (revision != Volatile.Read(ref _readingVersion) || FindLoadedMessage(messageId) is null) return;
         SelectedMessageId = messageId;
         AttachmentOpenError = null;
-
-        var body = await _app
-            .GetMessageBodyAsync(message.AccountId, messageId, cancellationToken)
-            .ConfigureAwait(false);
-        var html = await _app
-            .GetMessageHtmlForDisplayAsync(message.AccountId, messageId, cancellationToken)
-            .ConfigureAwait(false);
-        var attachments = await _app
-            .ListAttachmentsAsync(message.AccountId, messageId, cancellationToken)
-            .ConfigureAwait(false);
-        if (SelectedMessageId != messageId) return;
-        BodyText = body;
-        BodyHtml = html;
-        BodyUnavailable = string.IsNullOrEmpty(body) && string.IsNullOrEmpty(html);
+        BodyText = detail?.Text;
+        BodyHtml = detail?.Html;
+        BodyUnavailable = detail?.BodyUnavailable ?? true;
         SelectedToAddresses = message.ToAddresses;
         SelectedCcAddresses = message.CcAddresses;
 
-        Attachments = attachments;
+        Attachments = detail?.Attachments ?? [];
 
-        if (markRead && !message.IsRead)
+        if (markRead && !message.IsRead && (_searchHits == null || _searchHits.ContainsKey(messageId)))
         {
             await _app
-                .MarkReadLocallyAsync(message.AccountId, messageId, cancellationToken)
+                .MarkInMailboxAsync(message.AccountId, message.MailboxId, messageId, false, true,
+                    cancellationToken, localOnly: true)
                 .ConfigureAwait(false);
             ApplyToListed([messageId], item => item with { IsRead = true });
             await RefreshAfterFlagEditAsync(star: false, cancellationToken).ConfigureAwait(false);
@@ -755,10 +783,8 @@ public sealed partial class BrowseShell
         await SelectMailboxAsync(mailboxId, restoreThread: false, cancellationToken)
             .ConfigureAwait(false);
         var thread = Threads.FirstOrDefault(item => item.Messages.Any(message => message.Id == messageId));
-        if (thread is not null)
-        {
-            await SelectThreadAsync(thread.Latest.Id, cancellationToken).ConfigureAwait(false);
-        }
+        if (thread is not null &&
+            !await SelectThreadCoreAsync(thread.Latest.Id, cancellationToken).ConfigureAwait(false)) return;
 
         if (Messages.Any(m => m.Id == messageId))
         {
@@ -785,10 +811,26 @@ public sealed partial class BrowseShell
         await ReloadAfterSyncAsync(cancellationToken).ConfigureAwait(false);
     }
 
+    // Keep the entire conversation in the reader, but restrict destructive
+    // and flag actions to the Messages identified by the current search.
+    internal List<MessageInfo> ActionMessages() =>
+        MatchingMembers(CurrentThread()?.Messages ?? LoadedSelection());
+
+    private List<MessageInfo> MatchingMembers(IReadOnlyList<MessageInfo> members)
+    {
+        if (_searchHits is not { } hits) return members.ToList();
+        var matches = members.Where(m => hits.ContainsKey(m.Id)).ToList();
+        // An optimistic edit may remove the last hit. The reader retains
+        // its exact Message so the edit can be undone without touching siblings.
+        if (matches.Count == 0 && SelectedThreadId is null && SelectedMessageId is { } selected
+            && members.FirstOrDefault(m => m.Id == selected) is { } current)
+            matches.Add(current);
+        return matches;
+    }
+
     public async Task MarkSelectedReadAsync(CancellationToken cancellationToken = default)
     {
-        var targets = CurrentThread()?.Messages.ToList()
-            ?? LoadedSelection();
+        var targets = ActionMessages();
         if (targets.Count == 0)
         {
             throw new InvalidOperationException("Select a Message before changing read state.");
@@ -803,7 +845,7 @@ public sealed partial class BrowseShell
         foreach (var message in unread)
         {
             await _app
-                .MarkReadAsync(message.AccountId, message.Id, cancellationToken)
+                .MarkInMailboxAsync(message.AccountId, message.MailboxId, message.Id, false, true, cancellationToken)
                 .ConfigureAwait(false);
         }
 
@@ -813,8 +855,7 @@ public sealed partial class BrowseShell
 
     public async Task ToggleSelectedReadAsync(CancellationToken cancellationToken = default)
     {
-        var targets = CurrentThread()?.Messages.ToList()
-            ?? LoadedSelection();
+        var targets = ActionMessages();
         if (targets.Count == 0)
         {
             throw new InvalidOperationException("Select a Message before changing read state.");
@@ -831,8 +872,7 @@ public sealed partial class BrowseShell
 
     public async Task MarkSelectedUnreadAsync(CancellationToken cancellationToken = default)
     {
-        var targets = CurrentThread()?.Messages.ToList()
-            ?? LoadedSelection();
+        var targets = ActionMessages();
         if (targets.Count == 0)
         {
             throw new InvalidOperationException("Select a Message before marking it unread.");
@@ -841,7 +881,7 @@ public sealed partial class BrowseShell
         foreach (var message in targets)
         {
             await _app
-                .MarkUnreadAsync(message.AccountId, message.Id, cancellationToken)
+                .MarkInMailboxAsync(message.AccountId, message.MailboxId, message.Id, false, false, cancellationToken)
                 .ConfigureAwait(false);
         }
 
@@ -869,18 +909,18 @@ public sealed partial class BrowseShell
                     ? open
                     : null);
         var targets = thread is not null
-            ? thread.Messages.ToList()
+            ? MatchingMembers(thread.Messages)
             : FindLoadedMessage(id) is { } loaded ? [loaded] : [];
         if (targets.Count == 0)
         {
             throw new InvalidOperationException("Select a Message before flagging it.");
         }
 
-        var flagged = !targets[0].IsFlagged;
+        var flagged = !targets.Any(message => message.IsFlagged);
         foreach (var message in targets)
         {
             await _app
-                .MarkFlaggedAsync(message.AccountId, message.Id, flagged, cancellationToken)
+                .MarkInMailboxAsync(message.AccountId, message.MailboxId, message.Id, true, flagged, cancellationToken)
                 .ConfigureAwait(false);
         }
 
@@ -955,6 +995,44 @@ public sealed partial class BrowseShell
 
     public IReadOnlyList<Guid> RecentMoveMailboxIds => _recentMoveMailboxIds;
 
+    // Snapshot the visible scope before opening a modal. Account sync can
+    // replace the selection and even the membership of a conversation.
+    internal Action CaptureSelectionCheck(bool includeMessages = false)
+    {
+        var account = SelectedAccountId;
+        var mailbox = SelectedMailboxId;
+        var displayed = account is { } a && mailbox is { } b ? ObservedMailbox(a, b) : null;
+        var reading = SelectedMessageId;
+        var messages = includeMessages ? CaptureRelocateSelection() : null;
+        return () =>
+        {
+            if (account != SelectedAccountId || mailbox != SelectedMailboxId
+                || (includeMessages && reading != SelectedMessageId))
+                throw new InvalidOperationException("Selection changed. Review it before retrying.");
+            if (displayed != null) CheckDestination(displayed);
+            if (messages == null) return;
+            if (!messages.Select(m => m.MessageId).SequenceEqual(CaptureRelocateSelection().Select(m => m.MessageId)))
+                throw new InvalidOperationException("Conversation changed. Review it before retrying.");
+            foreach (var item in messages) CheckDestination(item.Source);
+        };
+    }
+
+    internal void CheckDestination(MailboxInfo displayed)
+    {
+        var current = ObservedMailbox(displayed.AccountId, displayed.Id);
+        if (current.Path != displayed.Path || current.UidValidity != displayed.UidValidity
+            || current.Role != displayed.Role)
+            throw new InvalidOperationException("Mailbox changed. Sync and select it again.");
+    }
+
+    private MailboxInfo ObservedMailbox(Guid accountId, Guid mailboxId) =>
+        Mailboxes.Concat(AllMailboxes).FirstOrDefault(b => b.AccountId == accountId && b.Id == mailboxId)
+        ?? throw new InvalidOperationException("Mailbox changed. Sync and select it again.");
+
+    private MailboxInfo ObservedRole(Guid accountId, MailboxRole role) =>
+        Mailboxes.Concat(AllMailboxes).FirstOrDefault(b => b.AccountId == accountId && b.Role == role)
+        ?? throw new InvalidOperationException($"This Account has no {role} Mailbox. Sync and try again.");
+
     public async Task MoveSelectedToMailboxAsync(
         Guid destinationMailboxId,
         CancellationToken cancellationToken = default)
@@ -962,10 +1040,11 @@ public sealed partial class BrowseShell
         var neighborId = NeighborThreadId();
         var items = CaptureRelocateSelection();
         var sourceMailboxId = CaptureSourceMailboxId();
-        foreach (var (accountId, messageId) in items)
+        var transfers = items.Select(item => (item, target: ObservedMailbox(item.Source.AccountId, destinationMailboxId)))
+            .ToArray();
+        foreach (var ((sourceBox, messageId), target) in transfers)
         {
-            await _app
-                .MoveMessageAsync(accountId, messageId, destinationMailboxId, cancellationToken)
+            await _app.MoveMessageAsync(sourceBox, messageId, target, cancellationToken)
                 .ConfigureAwait(false);
         }
 
@@ -983,11 +1062,31 @@ public sealed partial class BrowseShell
     {
         var items = CaptureRelocateSelection();
         var sourceMailboxId = CaptureSourceMailboxId();
-        foreach (var (accountId, messageId) in items)
+        // A thread can be partially copied. Check the whole selection before
+        // sending the first command so earlier successes are not replayed.
+        var transfers = items.Select(item => (item, target: ObservedMailbox(item.Source.AccountId, destinationMailboxId)))
+            .ToArray();
+        foreach (var group in items.GroupBy(item => item.Source.AccountId))
         {
-            await _app
-                .CopyMessageAsync(accountId, messageId, destinationMailboxId, cancellationToken)
-                .ConfigureAwait(false);
+            var ids = group.Select(item => item.MessageId).ToArray();
+            if (await _app.RequiresTransferReviewAsync(group.Key, ids, cancellationToken).ConfigureAwait(false))
+                throw new CopyUnconfirmedException(new InvalidOperationException("Transfer needs reconciliation."));
+        }
+
+        foreach (var ((sourceBox, messageId), target) in transfers)
+        {
+            try
+            {
+                await _app.CopyMessageAsync(sourceBox, messageId, target, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not CopyUnconfirmedException)
+            {
+                if (await _app.RequiresTransferReviewAsync(sourceBox.AccountId, [messageId], CancellationToken.None)
+                        .ConfigureAwait(false))
+                    throw new CopyUnconfirmedException(ex);
+                throw;
+            }
         }
 
         if (sourceMailboxId is { } source && source != destinationMailboxId)
@@ -998,126 +1097,40 @@ public sealed partial class BrowseShell
         await RefreshAllMailboxesAsync(cancellationToken).ConfigureAwait(false);
     }
 
-    public async Task MoveSelectedToTrashAsync(CancellationToken cancellationToken = default)
+    public Task MoveSelectedToTrashAsync(CancellationToken cancellationToken = default) =>
+        MoveToRoleAsync(MailboxRole.Trash, null, cancellationToken);
+
+    public Task RestoreSelectedFromTrashAsync(CancellationToken cancellationToken = default) =>
+        MoveToRoleAsync(MailboxRole.Inbox, MailboxRole.Trash, cancellationToken);
+
+    public Task MoveSelectedToJunkAsync(CancellationToken cancellationToken = default) =>
+        MoveToRoleAsync(MailboxRole.Junk, null, cancellationToken);
+
+    public Task MoveSelectedToArchiveAsync(CancellationToken cancellationToken = default) =>
+        MoveToRoleAsync(MailboxRole.Archive, null, cancellationToken);
+
+    public Task RestoreSelectedFromJunkAsync(CancellationToken cancellationToken = default) =>
+        MoveToRoleAsync(MailboxRole.Inbox, MailboxRole.Junk, cancellationToken);
+
+    private async Task MoveToRoleAsync(MailboxRole role, MailboxRole? from, CancellationToken cancellationToken)
     {
-        var items = CaptureRelocateSelection();
-        foreach (var (accountId, messageId) in items)
+        var transfers = CaptureRelocateSelection()
+            .Select(item => (item, target: ObservedRole(item.Source.AccountId, role))).ToArray();
+        if (from.HasValue && transfers.Any(t => t.item.Source.Role != from))
+            throw new InvalidOperationException($"Message is not in {from}. Sync before retrying.");
+        var neighbor = NeighborThreadId();
+        foreach (var ((source, messageId), target) in transfers)
         {
-            await _app
-                .MoveToTrashAsync(accountId, messageId, cancellationToken)
-                .ConfigureAwait(false);
+            await _app.MoveMessageAsync(source, messageId, target, cancellationToken).ConfigureAwait(false);
         }
-
-        await ReloadAfterRelocateAsync(NeighborThreadId(), cancellationToken).ConfigureAwait(false);
-    }
-
-    public async Task RestoreSelectedFromTrashAsync(CancellationToken cancellationToken = default)
-    {
-        var thread = CurrentThread();
-        if (thread is not null)
-        {
-            foreach (var item in thread.Messages)
-            {
-                await _app
-                    .RestoreFromTrashAsync(item.AccountId, item.Id, cancellationToken)
-                    .ConfigureAwait(false);
-            }
-        }
-        else
-        {
-            if (SelectedMessageId is not { } messageId)
-            {
-                throw new InvalidOperationException("Select a Message before restoring it from Trash.");
-            }
-
-            var message = RequireLoadedMessage(messageId);
-
-            await _app
-                .RestoreFromTrashAsync(message.AccountId, messageId, cancellationToken)
-                .ConfigureAwait(false);
-        }
-
-        await ReloadAfterRelocateAsync(NeighborThreadId(), cancellationToken).ConfigureAwait(false);
-    }
-
-    public async Task MoveSelectedToJunkAsync(CancellationToken cancellationToken = default)
-    {
-        var items = CaptureRelocateSelection();
-        foreach (var (accountId, messageId) in items)
-        {
-            await _app
-                .MoveToJunkAsync(accountId, messageId, cancellationToken)
-                .ConfigureAwait(false);
-        }
-
-        await ReloadAfterRelocateAsync(NeighborThreadId(), cancellationToken).ConfigureAwait(false);
-    }
-
-    public async Task MoveSelectedToArchiveAsync(CancellationToken cancellationToken = default)
-    {
-        var items = CaptureRelocateSelection();
-        foreach (var (accountId, messageId) in items)
-        {
-            await _app
-                .MoveToArchiveAsync(accountId, messageId, cancellationToken)
-                .ConfigureAwait(false);
-        }
-
-        await ReloadAfterRelocateAsync(NeighborThreadId(), cancellationToken).ConfigureAwait(false);
-    }
-
-    public async Task RestoreSelectedFromJunkAsync(CancellationToken cancellationToken = default)
-    {
-        var thread = CurrentThread();
-        if (thread is not null)
-        {
-            foreach (var item in thread.Messages)
-            {
-                await _app
-                    .RestoreFromJunkAsync(item.AccountId, item.Id, cancellationToken)
-                    .ConfigureAwait(false);
-            }
-        }
-        else
-        {
-            if (SelectedMessageId is not { } messageId)
-            {
-                throw new InvalidOperationException("Select a Message before restoring it from Junk.");
-            }
-
-            var message = RequireLoadedMessage(messageId);
-
-            await _app
-                .RestoreFromJunkAsync(message.AccountId, messageId, cancellationToken)
-                .ConfigureAwait(false);
-        }
-
-        await ReloadAfterRelocateAsync(NeighborThreadId(), cancellationToken).ConfigureAwait(false);
+        await ReloadAfterRelocateAsync(neighbor, cancellationToken).ConfigureAwait(false);
     }
 
     public async Task PermanentlyDeleteSelectedAsync(CancellationToken cancellationToken = default)
     {
-        var thread = CurrentThread();
-        if (thread is not null)
+        foreach (var (source, messageId) in CaptureRelocateSelection())
         {
-            foreach (var item in thread.Messages)
-            {
-                await _app
-                    .PermanentlyDeleteMessageAsync(item.AccountId, item.Id, cancellationToken)
-                    .ConfigureAwait(false);
-            }
-        }
-        else
-        {
-            if (SelectedMessageId is not { } messageId)
-            {
-                throw new InvalidOperationException("Select a Message before permanently deleting it.");
-            }
-
-            var message = RequireLoadedMessage(messageId);
-
-            await _app
-                .PermanentlyDeleteMessageAsync(message.AccountId, messageId, cancellationToken)
+            await _app.PermanentlyDeleteMessageAsync(source, messageId, cancellationToken)
                 .ConfigureAwait(false);
         }
 
@@ -1126,18 +1139,18 @@ public sealed partial class BrowseShell
 
     public Task EmptyTrashAsync(CancellationToken cancellationToken = default) =>
         EmptyRoleMailboxAsync(
-            (app, accountId, ct) => app.EmptyTrashAsync(accountId, ct),
+            MailboxRole.Trash,
             "Select an Account before emptying Trash.",
             cancellationToken);
 
     public Task EmptyJunkAsync(CancellationToken cancellationToken = default) =>
         EmptyRoleMailboxAsync(
-            (app, accountId, ct) => app.EmptyJunkAsync(accountId, ct),
+            MailboxRole.Junk,
             "Select an Account before emptying Junk.",
             cancellationToken);
 
     private async Task EmptyRoleMailboxAsync(
-        Func<MailtideApp, Guid, CancellationToken, Task> empty,
+        MailboxRole role,
         string missingAccountMessage,
         CancellationToken cancellationToken)
     {
@@ -1146,7 +1159,7 @@ public sealed partial class BrowseShell
             throw new InvalidOperationException(missingAccountMessage);
         }
 
-        await empty(_app, accountId, cancellationToken).ConfigureAwait(false);
+        await _app.EmptyMailboxAsync(ObservedRole(accountId, role), cancellationToken).ConfigureAwait(false);
 
         ClearMessageDetail();
         if (ShowingUnifiedInbox)
@@ -1281,14 +1294,9 @@ public sealed partial class BrowseShell
             return null;
         }
 
-        var dir = Path.Combine(Path.GetTempPath(), "MailtideDrag", Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(dir);
-        var name = MailShellFormatting.UniqueFileName(
-            content.FileName,
-            candidate => File.Exists(Path.Combine(dir, candidate)));
-        var path = Path.Combine(dir, name);
-        await File.WriteAllBytesAsync(path, content.Content, cancellationToken).ConfigureAwait(false);
-        return path;
+        return await FileOutput.CreateDragAsync(content.FileName,
+            (stream, token) => stream.WriteAsync(content.Content.AsMemory(), token).AsTask(), cancellationToken)
+            .ConfigureAwait(false);
     }
 
     public string SelectedMessageEmlFileName()
@@ -1305,20 +1313,9 @@ public sealed partial class BrowseShell
         string? subject,
         CancellationToken cancellationToken = default)
     {
-        var dir = Path.Combine(Path.GetTempPath(), "MailtideDrag", Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(dir);
-        var name = MailShellFormatting.UniqueFileName(
-            MessageRfc822.FileName(subject),
-            candidate => File.Exists(Path.Combine(dir, candidate)));
-        var path = Path.Combine(dir, name);
-        await using (var stream = File.Create(path))
-        {
-            await _app
-                .WriteMessageRfc822Async(accountId, messageId, stream, cancellationToken)
-                .ConfigureAwait(false);
-        }
-
-        return path;
+        return await FileOutput.CreateDragAsync(MessageRfc822.FileName(subject),
+            (stream, token) => _app.WriteMessageRfc822Async(accountId, messageId, stream, token), cancellationToken)
+            .ConfigureAwait(false);
     }
 
     public async Task ExportSelectedMessageAsync(
@@ -1347,34 +1344,42 @@ public sealed partial class BrowseShell
         CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(directory);
-        Directory.CreateDirectory(directory);
-        var attachments = ThreadAttachments.Count > 0 ? ThreadAttachments : Attachments;
+        cancellationToken.ThrowIfCancellationRequested();
+        var version = ReadingVersion;
+        AttachmentOpenError = null;
+        var attachments = (ThreadAttachments.Count > 0 ? ThreadAttachments : Attachments).ToArray();
         var saved = 0;
-        var used = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var attachment in attachments)
+        try
         {
-            var name = MailShellFormatting.UniqueFileName(
-                attachment.FileName,
-                candidate => used.Contains(candidate)
-                    || File.Exists(Path.Combine(directory, candidate)));
-            used.Add(name);
-            var content = await _app
-                .OpenAttachmentAsync(attachment.AccountId, attachment.Id, cancellationToken)
-                .ConfigureAwait(false);
-            if (content is null)
+            foreach (var attachment in attachments)
             {
-                continue;
+                cancellationToken.ThrowIfCancellationRequested();
+                if (attachment.ContentOmitted) continue;
+                try
+                {
+                    var content = await _app.OpenAttachmentAsync(attachment.AccountId, attachment.Id, cancellationToken)
+                        .ConfigureAwait(false);
+                    if (content is null) continue;
+                    await FileOutput.SaveUniqueAsync(directory, attachment.FileName,
+                        (stream, token) => stream.WriteAsync(content.Content.AsMemory(), token).AsTask(), cancellationToken)
+                        .ConfigureAwait(false);
+                    saved++;
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException)
+                {
+                    // A failed part must not hide other available files.
+                }
             }
 
-            await File.WriteAllBytesAsync(
-                    Path.Combine(directory, name),
-                    content.Content,
-                    cancellationToken)
-                .ConfigureAwait(false);
-            saved++;
+            return saved;
         }
-
-        return saved;
+        finally
+        {
+            if (saved < attachments.Length && ReadingVersion == version)
+                AttachmentOpenError = $"Saved {saved} of {attachments.Length} attachments. "
+                    + (cancellationToken.IsCancellationRequested ? "Save cancelled."
+                        : "Some files are unavailable or could not be written.");
+        }
     }
 
     private void RefreshAuthenticationFailurePrompt()
@@ -1401,6 +1406,7 @@ public sealed partial class BrowseShell
 
     private void ClearMessageDetail()
     {
+        Interlocked.Increment(ref _readingVersion);
         SelectedMessageId = null;
         BodyText = null;
         BodyHtml = null;
@@ -1441,9 +1447,15 @@ public sealed partial class BrowseShell
 
     public async Task SyncCurrentScopeAsync(CancellationToken cancellationToken = default)
     {
-        var accountIds = ShowingUnifiedInbox || SelectedAccountId is null
-            ? Accounts.Select(account => account.Id).ToList()
-            : [SelectedAccountId.Value];
+        List<Guid> accountIds;
+        lock (_listingGate)
+        {
+            // A removed saved scope has no owner. Only an explicitly unified
+            // listing may flush more than one account's Outbox.
+            if (ShowingUnifiedInbox) accountIds = Accounts.Select(account => account.Id).ToList();
+            else if (SelectedAccountId is { } owner) accountIds = [owner];
+            else return;
+        }
 
         foreach (var accountId in accountIds)
         {
@@ -1466,9 +1478,15 @@ public sealed partial class BrowseShell
         var version = _listingVersion;
         await LoadAccountsAsync(cancellationToken).ConfigureAwait(false);
         await RefreshRejectedBatchAsync(cancellationToken).ConfigureAwait(false);
-        if (version != _listingVersion || _searchPending)
+        lock (_listingGate)
         {
-            return;
+            if (_searchPending)
+            {
+                ++_searchDataVersion;
+                _refreshOwed = true;
+                return;
+            }
+            if (version != _listingVersion) return;
         }
 
         if (ShowingOutbox || (!ShowingUnifiedInbox && SelectedMailboxId is null))
@@ -1490,7 +1508,10 @@ public sealed partial class BrowseShell
             if (version != _listingVersion) return;
         }
 
+        var reading = SelectedMessageId;
         await ReloadListingAsync(cancellationToken).ConfigureAwait(false);
+        if (reading.HasValue && reading == SelectedMessageId && Conversation.Count != ConversationSource().Count)
+            await RefreshConversationAsync(cancellationToken).ConfigureAwait(false);
     }
 
     public IReadOnlyList<ShellNavItem> BuildNavItems()
@@ -1828,11 +1849,12 @@ public sealed partial class BrowseShell
             thread = threads.FirstOrDefault(item => item.Messages.Any(message => message.Id == messageId));
         }
         _conversationMembers = thread?.Messages ?? [hit];
-        var unread = _conversationMembers.Where(message => !message.IsRead).ToList();
+        var unread = MatchingMembers(_conversationMembers).Where(message => !message.IsRead).ToList();
         foreach (var message in unread)
         {
             await _app
-                .MarkReadLocallyAsync(message.AccountId, message.Id, cancellationToken)
+                .MarkInMailboxAsync(message.AccountId, message.MailboxId, message.Id, false, true,
+                    cancellationToken, localOnly: true)
                 .ConfigureAwait(false);
         }
 
@@ -1842,7 +1864,6 @@ public sealed partial class BrowseShell
             await RefreshAfterFlagEditAsync(star: false, cancellationToken).ConfigureAwait(false);
         }
 
-        await LoadThreadAttachmentsAsync(cancellationToken).ConfigureAwait(false);
         await RefreshConversationAsync(cancellationToken).ConfigureAwait(false);
     }
 
@@ -1868,22 +1889,21 @@ public sealed partial class BrowseShell
 
     public async Task RefreshConversationAsync(CancellationToken cancellationToken = default)
     {
+        var revision = Volatile.Read(ref _readingVersion);
         var selectedId = SelectedMessageId;
         var threadId = SelectedThreadId;
         var needle = MailShellFormatting.SearchHighlightNeedle(SearchQuery);
         var cards = new List<ConversationCard>();
         var threadAttachments = new List<AttachmentInfo>();
-        foreach (var message in MailShellFormatting.OrderConversationMessages(ConversationSource(), ConversationNewestFirst))
+        var members = MailShellFormatting.OrderConversationMessages(ConversationSource(), ConversationNewestFirst);
+        var contents = await _app.ReadConversationAsync(members, cancellationToken).ConfigureAwait(false);
+        foreach (var message in members)
         {
-            var body = await _app
-                .GetMessageBodyAsync(message.AccountId, message.Id, cancellationToken)
-                .ConfigureAwait(false);
-            var html = await _app
-                .GetMessageHtmlForDisplayAsync(message.AccountId, message.Id, cancellationToken)
-                .ConfigureAwait(false);
-            var attachments = await _app
-                .ListAttachmentsAsync(message.AccountId, message.Id, cancellationToken)
-                .ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+            var detail = contents.GetValueOrDefault((message.AccountId, message.Id));
+            var body = detail?.Text;
+            var html = detail?.Html;
+            var attachments = detail?.Attachments ?? [];
             threadAttachments.AddRange(attachments);
             cards.Add(new ConversationCard
             {
@@ -1895,7 +1915,7 @@ public sealed partial class BrowseShell
                 BccLine = MailShellFormatting.Recipients("Bcc: ", message.BccAddresses),
                 ReplyToLine = MailShellFormatting.Recipients("Reply-To: ", message.ReplyToAddresses),
                 HasRemoteImages = HtmlRemoteContentPolicy.HasRemoteImages(html),
-                BodyUnavailable = string.IsNullOrEmpty(body) && string.IsNullOrEmpty(html),
+                BodyUnavailable = detail?.BodyUnavailable ?? true,
                 BodyText = body ?? string.Empty,
                 BodyHtml = html,
                 IsSelected = message.Id == selectedId,
@@ -1905,7 +1925,8 @@ public sealed partial class BrowseShell
             });
         }
 
-        if (SelectedMessageId != selectedId || (selectedId is null && SelectedThreadId != threadId)) return;
+        if (revision != Volatile.Read(ref _readingVersion) || SelectedMessageId != selectedId
+            || (selectedId is null && SelectedThreadId != threadId)) return;
         ThreadAttachments = threadAttachments;
         Conversation = cards;
     }
@@ -1954,20 +1975,11 @@ public sealed partial class BrowseShell
         RefreshListedCards();
     }
 
-    private IReadOnlyList<(Guid AccountId, Guid MessageId)> CaptureRelocateSelection()
+    private IReadOnlyList<(MailboxInfo Source, Guid MessageId)> CaptureRelocateSelection()
     {
-        if (CurrentThread() is { } thread)
-        {
-            return thread.Messages.Select(item => (item.AccountId, item.Id)).ToList();
-        }
-
-        if (SelectedMessageId is not { } messageId)
-        {
-            throw new InvalidOperationException("Select a Message before moving it.");
-        }
-
-        var message = RequireLoadedMessage(messageId);
-        return [(message.AccountId, messageId)];
+        var messages = ActionMessages();
+        if (messages.Count == 0) throw new InvalidOperationException("Select a Message before moving it.");
+        return messages.Select(item => (ObservedMailbox(item.AccountId, item.MailboxId), item.Id)).ToList();
     }
 
     private Guid? CaptureSourceMailboxId() =>
@@ -2184,10 +2196,13 @@ public sealed partial class BrowseShell
             ?? Threads.FirstOrDefault(item => item.Messages.Any(message => message.Id == id));
         if (neighbor is not null)
         {
-            await SelectThreadAsync(neighbor.Latest.Id, cancellationToken).ConfigureAwait(false);
-            var selectId = neighbor.Messages.Any(message => message.Id == id)
-                ? id
-                : neighbor.Latest.Id;
+            if (_searchHits is not null)
+            {
+                await OpenListedThreadAsync(neighbor.Latest.Id, cancellationToken).ConfigureAwait(false);
+                return;
+            }
+            if (!await SelectThreadCoreAsync(neighbor.Latest.Id, cancellationToken).ConfigureAwait(false)) return;
+            var selectId = neighbor.Messages.Any(message => message.Id == id) ? id : neighbor.Latest.Id;
             if (Messages.Any(message => message.Id == selectId))
             {
                 await SelectMessageAsync(selectId, cancellationToken).ConfigureAwait(false);
@@ -2210,23 +2225,27 @@ public sealed partial class BrowseShell
 
     public async Task RevealInMailboxAsync(CancellationToken cancellationToken = default)
     {
-        var message = CurrentThread()?.Latest
-            ?? FindLoadedMessage(SelectedMessageId)
-            ?? Messages.FirstOrDefault();
-        if (message is null)
-        {
-            throw new InvalidOperationException("Select a Message before revealing its Mailbox.");
-        }
+        var message = FindLoadedMessage(SelectedMessageId) ?? CurrentThread()?.Latest ?? Messages.FirstOrDefault()
+            ?? throw new InvalidOperationException("Select a Message before revealing its Mailbox.");
 
-        var messageId = message.Id;
-        await SelectAccountAsync(message.AccountId, cancellationToken).ConfigureAwait(false);
-        await SelectMailboxAsync(message.MailboxId, restoreThread: false, cancellationToken)
-            .ConfigureAwait(false);
-        var thread = Threads.FirstOrDefault(item => item.Messages.Any(member => member.Id == messageId))
-            ?? Threads.FirstOrDefault(item => item.Latest.Id == messageId);
+        var account = SelectAccountAsync(message.AccountId, cancellationToken);
+        var navigation = NavigationVersion;
+        await account.ConfigureAwait(false);
+        if (navigation != NavigationVersion || SelectedAccountId != message.AccountId) return;
+        // Reveal leaves the filter, including sticky chips. Keep the exact
+        // reading target without marking the rest of the thread read.
+        SearchQuery = string.Empty;
+        var mailbox = SelectMailboxAsync(message.MailboxId, restoreThread: false, cancellationToken);
+        navigation = NavigationVersion;
+        await mailbox.ConfigureAwait(false);
+        if (navigation != NavigationVersion || SelectedMailboxId != message.MailboxId) return;
+        var thread = Threads.FirstOrDefault(t => t.Messages.Any(member => member.Id == message.Id));
         if (thread is not null)
         {
-            await SelectThreadAsync(thread.Latest.Id, cancellationToken).ConfigureAwait(false);
+            await RestoreReadingAsync(thread, thread.Messages.Single(m => m.Id == message.Id), cancellationToken)
+                .ConfigureAwait(false);
+            if (navigation == NavigationVersion && SelectedMessageId == message.Id)
+                await RememberSelectedThreadAsync(cancellationToken).ConfigureAwait(false);
         }
     }
 
@@ -2274,8 +2293,7 @@ public sealed partial class BrowseShell
                 if (matchThread(Threads[i]))
                 {
                     var latestId = Threads[i].Latest.Id;
-                    await SelectThreadAsync(latestId, cancellationToken).ConfigureAwait(false);
-                    await SelectMessageAsync(latestId, cancellationToken).ConfigureAwait(false);
+                    await OpenListedThreadAsync(latestId, cancellationToken).ConfigureAwait(false);
                     return true;
                 }
             }
@@ -2288,8 +2306,7 @@ public sealed partial class BrowseShell
             if (matchThread(Threads[i]))
             {
                 var latestId = Threads[i].Latest.Id;
-                await SelectThreadAsync(latestId, cancellationToken).ConfigureAwait(false);
-                await SelectMessageAsync(latestId, cancellationToken).ConfigureAwait(false);
+                await OpenListedThreadAsync(latestId, cancellationToken).ConfigureAwait(false);
                 return true;
             }
         }
@@ -2355,8 +2372,7 @@ public sealed partial class BrowseShell
             if (matchThread(Threads[i]))
             {
                 var latestId = Threads[i].Latest.Id;
-                await SelectThreadAsync(latestId, cancellationToken).ConfigureAwait(false);
-                await SelectMessageAsync(latestId, cancellationToken).ConfigureAwait(false);
+                await OpenListedThreadAsync(latestId, cancellationToken).ConfigureAwait(false);
                 return true;
             }
         }
@@ -2393,11 +2409,12 @@ public sealed partial class BrowseShell
 
     private async Task MarkListedMessagesReadAsync(CancellationToken cancellationToken)
     {
-        var unread = Messages.Where(message => !message.IsRead).ToList();
+        var unread = MatchingMembers(Messages).Where(message => !message.IsRead).ToList();
         foreach (var message in unread)
         {
             await _app
-                .MarkReadLocallyAsync(message.AccountId, message.Id, cancellationToken)
+                .MarkInMailboxAsync(message.AccountId, message.MailboxId, message.Id, false, true,
+                    cancellationToken, localOnly: true)
                 .ConfigureAwait(false);
         }
 

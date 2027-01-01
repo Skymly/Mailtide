@@ -597,8 +597,7 @@ public static class MailShellFormatting
     }
 
     public static string? ThreadSenderAddress(ThreadRow? row) =>
-        row?.Thread?.Latest.FromAddress
-        ?? row?.SearchHit?.FromAddress
+        row?.OpenMessage?.FromAddress
         ?? row?.FromAddress;
 
     public static string FromSearchQuery(string? fromAddress)
@@ -889,7 +888,8 @@ public static class MailShellFormatting
         && parsed.FilenameContains is null;
 
     private static bool HasNoFreeTextOrPeople(MessageSearch.Parsed parsed) =>
-        string.IsNullOrEmpty(parsed.Text)
+        !parsed.HasExclusions
+        && string.IsNullOrEmpty(parsed.Text)
         && parsed.FromContains is null
         && parsed.ToContains is null
         && parsed.CcContains is null
@@ -1366,20 +1366,30 @@ public static class MailShellFormatting
     public static string OutboxTimeline(OutboxItemInfo item)
     {
         ArgumentNullException.ThrowIfNull(item);
+        if (item.HistoryDamaged) return "Attempt history unavailable.";
         if (item.Attempts.Count == 0)
         {
-            return "Queued " + DateLabel(item.UpdatedAt);
+            return "Queued message · No attempt history recorded. Updated " + DateLabel(item.UpdatedAt);
         }
 
-        return string.Join("\n", item.Attempts.Select(OutboxTimelineLine));
+        int submission = 0;
+        var lines = new string[item.Attempts.Count];
+        for (int index = 0; index < lines.Length; index++)
+        {
+            var attempt = item.Attempts[index];
+            if (attempt.Kind == OutboxAttemptKind.Attempted) submission++;
+            bool alreadyShown = index == lines.Length - 1 && attempt.Error == item.ErrorMessage;
+            lines[index] = OutboxTimelineLine(attempt, submission, alreadyShown);
+        }
+        return string.Join("\n", lines);
     }
 
-    private static string OutboxTimelineLine(OutboxAttemptInfo attempt)
+    private static string OutboxTimelineLine(OutboxAttemptInfo attempt, int submission, bool alreadyShown)
     {
         var label = attempt.Kind switch
         {
             OutboxAttemptKind.Queued => "Queued",
-            OutboxAttemptKind.Attempted => "Send attempt",
+            OutboxAttemptKind.Attempted => $"Send attempt {submission}",
             OutboxAttemptKind.Failed => "Failed",
             OutboxAttemptKind.Requeued => "Re-queued",
             OutboxAttemptKind.Unconfirmed => "Check delivery",
@@ -1388,8 +1398,8 @@ public static class MailShellFormatting
             OutboxAttemptKind.Accepted => "Accepted by server",
             _ => attempt.Kind.ToString(),
         };
-        var line = label + " " + DateLabel(attempt.At);
-        return attempt.Error is { Length: > 0 } error ? line + " — " + error : line;
+        var line = label + " · " + attempt.At.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss zzz", CultureInfo.InvariantCulture);
+        return !alreadyShown && attempt.Error is { Length: > 0 } error ? line + " — " + error : line;
     }
 
     public static bool OutboxItemMatches(OutboxItemInfo item, string? query)
@@ -1660,13 +1670,7 @@ public static class MailShellFormatting
     public static string UniqueFileName(string? fileName, Func<string, bool> exists)
     {
         ArgumentNullException.ThrowIfNull(exists);
-        var raw = string.IsNullOrWhiteSpace(fileName) ? "attachment" : fileName.Trim();
-        var name = Path.GetFileName(raw.Replace('\\', '/'));
-        if (name.Length == 0 || name is "." or "..")
-        {
-            name = "attachment";
-        }
-
+        var name = DownloadName.Attachment(fileName);
         if (!exists(name))
         {
             return name;
@@ -1960,6 +1964,8 @@ public sealed record ConversationCard
     public bool ShowUnavailable => BodyUnavailable && !IsSelected;
 
     public bool ShowRemoteImagesCaption => HasRemoteImages;
+
+    public bool ShowBlockedCaption => ShowRemoteImagesCaption && !IsSelected;
 
     public IReadOnlyList<AttachmentInfo> Attachments { get; init; } = [];
 

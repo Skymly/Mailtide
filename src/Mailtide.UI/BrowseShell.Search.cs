@@ -8,13 +8,20 @@ public sealed partial class BrowseShell
     // happen away from the UI dispatcher. Publish the complete listing only if still current.
     private readonly Lock _listingGate = new();
     private volatile int _listingVersion;
-    private volatile int _flagVersion;
+    private volatile int _searchDataVersion;
     private volatile bool _searchPending;
+    private CancellationTokenSource? _searchWork;
+    private bool _refreshOwed;
     private Guid? _awaitingFirstInbox;
     private (Guid Thread, Guid? Message)? _searchReturn;
     private IReadOnlyDictionary<Guid, string>? _searchHits;
 
     internal int NavigationVersion { get; private set; }
+
+    internal bool NeedsListingRefresh
+    {
+        get { lock (_listingGate) return _refreshOwed; }
+    }
 
     internal void InvalidateSearch()
     {
@@ -23,6 +30,7 @@ public sealed partial class BrowseShell
             if (_searchPending)
             {
                 ++_listingVersion;
+                _searchWork?.Cancel();
                 _searchPending = false;
             }
         }
@@ -34,7 +42,11 @@ public sealed partial class BrowseShell
         {
             EndBatch();
             ++NavigationVersion;
+            _searchWork?.Cancel();
+            if (SavedSearchNotice is not null) SearchQuery = string.Empty;
+            ClearSavedScope();
             _searchPending = false;
+            _refreshOwed = false;
             _awaitingFirstInbox = null;
             Threads = [];
             Messages = [];
@@ -49,6 +61,7 @@ public sealed partial class BrowseShell
         lock (_listingGate)
         {
             if (_listingVersion != version || _searchPending) return;
+            _refreshOwed = false;
             Threads = threads;
             ReconcileBatch();
             ApplyThreadListing();
@@ -64,7 +77,11 @@ public sealed partial class BrowseShell
     // worker to produce another refresh, including when the server rejects STORE.
     private async Task RefreshAfterFlagEditAsync(bool star, CancellationToken cancellationToken)
     {
-        lock (_listingGate) ++_flagVersion;
+        lock (_listingGate)
+        {
+            ++_searchDataVersion;
+            if (_searchPending) _refreshOwed = true;
+        }
         var query = SearchQuery;
         if (!ShowingOutbox && query.Length > 0 && MessageSearch.OrClauses(query)
             .Select(MessageSearch.Parse).Any(p => star ? p.FlaggedOnly || p.NotFlagged : p.UnreadOnly || p.ReadOnly))
@@ -76,50 +93,65 @@ public sealed partial class BrowseShell
             Mailboxes = AllMailboxes.Where(m => m.AccountId == accountId).ToList();
     }
 
-    private async Task SearchCoreAsync(string query, bool refresh, CancellationToken cancellationToken)
+    private async Task SearchCoreAsync(string query, bool refresh, CancellationToken cancellationToken,
+        SavedSearch? saved = null)
     {
         cancellationToken.ThrowIfCancellationRequested();
         query = string.IsNullOrWhiteSpace(query) ? string.Empty : query;
         int version;
+        SearchOrigin? returning;
+        CancellationTokenSource work;
         lock (_listingGate)
         {
             if (refresh && (_searchPending || query != SearchQuery)) return;
-            if (query != SearchQuery) EndBatch();
+            // Typing or pressing a filter must not discard the Back link
+            // or turn an unavailable search into an ownerless listing.
+            if (saved is null && SavedScopeUnavailable && query.Length > 0) return;
+            if (query.Length > 0) saved ??= ActiveSavedSearch;
+            returning = query.Length == 0 ? _savedOrigin : null;
+            if (query != SearchQuery || saved != ActiveSavedSearch) EndBatch();
             version = ++_listingVersion;
             if (ShowingOutbox)
             {
                 SearchQuery = query;
                 return;
             }
+            // Replacing a search also interrupts queued/running EF reads.
+            // A version check alone leaves the old reader holding the gate.
+            _searchWork?.Cancel();
+            work = _searchWork = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             _searchPending = true;
         }
 
-        var accountId = SelectedAccountId;
-        var mailboxId = SelectedMailboxId;
-        var unified = ShowingUnifiedInbox;
+        var accountId = returning is null ? SelectedAccountId : returning.Account;
+        var mailboxId = returning is null ? SelectedMailboxId : returning.Mailbox;
+        var unified = returning?.Unified ?? ShowingUnifiedInbox;
         try
         {
             SearchListing listing;
             (Guid Thread, Guid? Message)? restore;
             while (true)
             {
-                var flags = _flagVersion;
+                var dataVersion = _searchDataVersion;
                 var selectedMessage = SelectedMessageId;
                 var selectedThread = SelectedThreadId;
                 var reading = refresh ? FindLoadedMessage(selectedMessage ?? selectedThread) : null;
                 // SQLite's asynchronous APIs may finish synchronously on the calling thread.
                 listing = await Task.Run(() => LoadSearchAsync(
-                    query, unified, accountId, mailboxId, reading, version, cancellationToken), cancellationToken)
+                    query, unified, accountId, mailboxId, reading, version, saved, work.Token), work.Token)
                     .ConfigureAwait(ConfigureAwaitOptions.ForceYielding | ConfigureAwaitOptions.ContinueOnCapturedContext);
+                if (returning is not null) await VerifyReturnAsync(returning, work.Token);
                 lock (_listingGate)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
                     if (version != _listingVersion) return;
-                    // A flag edit during an existing query cannot launch another refresh.
-                    // Re-read before publishing instead of resurrecting an ineligible row.
-                    if (flags != _flagVersion || (refresh &&
+                    // Local edits and sync completion can race with both
+                    // the database read and its dispatcher continuation.
+                    if (dataVersion != _searchDataVersion || (refresh &&
                         (selectedMessage != SelectedMessageId || selectedThread != SelectedThreadId))) continue;
+                    PublishScope(saved, listing.Saved, returning, query);
                     restore = PublishSearchListing(query, listing);
+                    _refreshOwed = false;
                     _searchPending = false;
                     break;
                 }
@@ -127,25 +159,61 @@ public sealed partial class BrowseShell
 
             if (restore is { } previous)
             {
-                var thread = listing.Threads.FirstOrDefault(t => t.Latest.Id == previous.Thread
-                    || t.Messages.Any(m => m.Id == previous.Thread));
+                var anchor = previous.Message ?? previous.Thread;
+                var thread = listing.Threads.FirstOrDefault(t => t.Latest.Id == anchor
+                    || t.Messages.Any(m => m.Id == anchor));
                 if (thread is null || version != _listingVersion) return;
                 var target = thread.Messages.FirstOrDefault(m => m.Id == previous.Message) ?? thread.Latest;
                 await RestoreReadingAsync(thread, target, cancellationToken);
             }
         }
-        finally
+        catch (OperationCanceledException) when (work.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+        {
+            // Input and navigation changes are not caller cancellation.
+        }
+        catch (ArgumentException ex) when (saved is not null && query != saved.Query)
         {
             lock (_listingGate)
             {
-                if (version == _listingVersion) _searchPending = false;
+                if (version == _listingVersion)
+                {
+                    EndBatch();
+                    SavedSearchNotice = ex.Message;
+                    PublishSearchListing(query, new([], [], new Dictionary<Guid, string>()));
+                }
             }
+        }
+        catch (SavedSearchUnavailableException ex) when (saved is not null || returning is not null)
+        {
+            lock (_listingGate)
+            {
+                if (version == _listingVersion) InvalidateSavedScope(ex.Message, returning is not null);
+            }
+        }
+        finally
+        {
+            var replay = false;
+            lock (_listingGate)
+            {
+                if (_searchWork == work) _searchWork = null;
+                work.Dispose();
+                if (version == _listingVersion)
+                {
+                    _searchPending = false;
+                    replay = _refreshOwed;
+                    _refreshOwed = false;
+                }
+            }
+            // The cancelled request must not discard an independent sync
+            // notification. Refresh only the still-committed selection.
+            if (replay && _listingVersion == version)
+                await ReloadAfterSyncAsync(CancellationToken.None).ConfigureAwait(false);
         }
     }
 
     private (Guid Thread, Guid? Message)? PublishSearchListing(string query, SearchListing listing)
     {
-        if (SearchQuery.Length == 0 && SelectedThreadId is { } selected)
+        if (query.Length > 0 && SearchQuery.Length == 0 && SelectedThreadId is { } selected)
             _searchReturn = (selected, SelectedMessageId);
         var restore = query.Length == 0 ? _searchReturn : null;
         if (query.Length == 0) _searchReturn = null;
@@ -177,13 +245,14 @@ public sealed partial class BrowseShell
         IReadOnlyList<MessageThreadInfo> Threads,
         IReadOnlyList<MessageInfo> Messages,
         IReadOnlyDictionary<Guid, string>? Hits,
-        MessageThreadInfo? Reading = null);
+        MessageThreadInfo? Reading = null,
+        SavedSearchResult? Saved = null);
 
     private async Task<SearchListing> LoadSearchAsync(
         string query, bool unified, Guid? accountId, Guid? mailboxId, MessageInfo? reading,
-        int version, CancellationToken cancellationToken)
+        int version, SavedSearch? saved, CancellationToken cancellationToken)
     {
-        if (!unified && (accountId is null || mailboxId is null)) return new([], [], null);
+        if (saved is null && !unified && (accountId is null || mailboxId is null)) return new([], [], null);
         if (query.Length == 0)
         {
             var all = unified
@@ -193,10 +262,19 @@ public sealed partial class BrowseShell
             return new(all, all.Select(t => t.Latest).ToList(), null);
         }
 
-        var hits = unified
+        if (saved is null && await _app.TryFilterThreadsAsync(
+            unified ? null : accountId, unified ? null : mailboxId, query, reading?.Id, cancellationToken)
+            .ConfigureAwait(false) is { } filtered)
+            return new(filtered.Threads, filtered.Matches,
+                filtered.Matches.ToDictionary(m => m.Id, m => m.Preview), filtered.Reading);
+
+        var result = saved is null ? null : await _app.PreviewSavedSearchAsync(saved, query, cancellationToken)
+            .ConfigureAwait(false);
+        var hits = result is not null ? result.Messages : unified
             ? await _app.SearchUnifiedInboxAsync(query, cancellationToken).ConfigureAwait(false)
             : await _app.SearchMessagesAsync(accountId!.Value, mailboxId!.Value, query, cancellationToken)
                 .ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
         var previews = hits.ToDictionary(hit => hit.Id, hit => hit.Preview);
         var threads = new List<MessageThreadInfo>();
         MessageThreadInfo? open = null;
@@ -211,6 +289,7 @@ public sealed partial class BrowseShell
                 .ConfigureAwait(false);
             foreach (var thread in listed)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 var match = false;
                 MessageInfo[]? changed = null;
                 for (var i = 0; i < thread.Messages.Count; ++i)
@@ -232,7 +311,7 @@ public sealed partial class BrowseShell
 
         return new(threads.OrderByDescending(t => t.Latest.ReceivedAt)
             .ThenBy(t => t.Latest.Subject, StringComparer.OrdinalIgnoreCase)
-            .ThenBy(t => t.Latest.Id).ToList(), hits, previews, open);
+            .ThenBy(t => t.Latest.Id).ToList(), hits, previews, open, result);
     }
 
     public MessageInfo? MatchingSearchMessage(MessageThreadInfo thread)
@@ -248,5 +327,25 @@ public sealed partial class BrowseShell
             }
         }
         return result;
+    }
+
+
+    internal int ListingVersion => _listingVersion;
+
+    internal bool MatchesCurrentSearch(Guid messageId) =>
+        _searchHits is null || _searchHits.ContainsKey(messageId);
+
+    // A drag can outlive a debounce, selection change or a refreshed result.
+    // Do not resolve a detached row against whatever happens to be selected.
+    internal Guid[] DragTargets(ThreadRow row)
+    {
+        if (row.ListingVersion != _listingVersion || _searchPending || BatchActive || ShowingOutbox
+            || row.OpenMessage is not { } open || !MatchesCurrentSearch(open.Id)) return [];
+        if (row.Thread is null)
+            return Messages.Any(m => m.Id == open.Id) ? [open.Id] : [];
+        var visible = Threads.FirstOrDefault(t => t.Latest.Id == row.Id);
+        if (visible is null || SearchOpenMessageId(visible) != open.Id
+            || !visible.Messages.Select(m => m.Id).SequenceEqual(row.Thread.Messages.Select(m => m.Id))) return [];
+        return visible.Messages.Where(m => MatchesCurrentSearch(m.Id)).Select(m => m.Id).ToArray();
     }
 }
