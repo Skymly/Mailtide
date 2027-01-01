@@ -596,11 +596,16 @@
                         Click="OnLoadImagesClick" />
                 <TextBlock Name="RemoteImageNotice" VerticalAlignment="Center" TextWrapping="Wrap" FontSize="12" />
               </DockPanel>
-              <NativeWebView Name="MessageHtmlView"
-                               MinHeight="180"
-                               Margin="0,12,0,0"
-                               NavigationStarted="OnMessageHtmlNavigationStarted"
-                               NewWindowRequested="OnMessageHtmlNewWindowRequested" />
+                <local:MessageHtmlHost Name="MessageHtmlView"
+                                       MinHeight="180"
+                                       Margin="0,12,0,0"
+                                       ReaderChanged="OnReaderChanged" />
+                <Button Name="RetryHtmlButton"
+                        Content="Retry HTML view"
+                        Margin="0,8,0,0"
+                        Padding="8,4"
+                        IsVisible="False"
+                        Click="OnRetryHtmlClick" />
                 <TextBox Name="MessageBodyBox"
                          IsReadOnly="True"
                          AcceptsReturn="True"

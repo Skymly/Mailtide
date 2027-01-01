@@ -7,6 +7,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="Mailtide.Desktop.Tests" />
     <ProjectReference Include="..\Mailtide.Core\Mailtide.Core.csproj" />
   </ItemGroup>
 

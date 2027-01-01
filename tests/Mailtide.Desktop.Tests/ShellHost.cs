@@ -55,7 +55,7 @@ internal static class ShellHost
 
     public static Window Show(MailShellView view, double scale = 1.0)
     {
-        // No native handle is available on Headless. Exclude only the embedded platform web view.
+        // Keep the lazy HTML host detached on Headless, where no native handle exists.
         var web = view.FindControl<Control>("MessageHtmlView")!;
         ((Panel)web.Parent!).Children.Remove(web);
         var window = new Window

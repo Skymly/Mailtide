@@ -50,10 +50,11 @@ def appimage(output: Path, publish: Path, tool: Path, runtime: Path | None) -> P
     return image
 
 
-def launch(root: Path, exe: Path) -> None:
+def launch(root: Path, exe: Path, *, html: bool = False) -> None:
     for phase in ("created", "reopened"):
         env = dict(os.environ, MAILTIDE_PROBE_DIRECTORY=str(root), MAILTIDE_PROBE_PHASE=phase,
                    WEBVIEW2_USER_DATA_FOLDER=str(root / "webview"), APPIMAGE_EXTRACT_AND_RUN="1")
+        env["MAILTIDE_PROBE_HTML"] = "1" if html else "0"
         env.pop("MAILTIDE_GOOGLE_OAUTH_CLIENT_ID", None)
         env.pop("MAILTIDE_MICROSOFT_OAUTH_CLIENT_ID", None)
         failed = root / "failed"
@@ -76,8 +77,10 @@ def launch(root: Path, exe: Path) -> None:
             detail = stage.read_text(encoding="utf-8") if stage.exists() else "before bootstrap"
             raise SystemExit(f"Probe {phase} failed at {detail} (exit {process.returncode})")
         report = marker.read_text(encoding="utf-8")
-        checks = ["store=" + phase, "empty-ui=ok", "FTS5=ok", "trigram=ok", "attachment=ok",
+        checks = ["store=" + phase, "empty-ui=ok", "lazy-reader=ok", "FTS5=ok", "trigram=ok", "attachment=ok",
                   "outbox=ok", "DPAPI=ok" if os.name == "nt" else "libsecret=ok"]
+        if html:
+            checks.extend(["html=ok", "engine=WebView2"])
         if phase == "reopened":
             checks.append("layout=ok")
         if not all(check in report for check in checks):
@@ -88,6 +91,7 @@ def launch(root: Path, exe: Path) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dotnet", default="dotnet")
+    parser.add_argument("--html", action="store_true", help="Also render and read an offline page in Windows WebView2")
     parser.add_argument("--appimagetool", type=Path,
                         default=REPO / "artifacts/tools/appimagetool-x86_64.AppImage")
     parser.add_argument("--runtime", type=Path, help="Optional locally verified AppImage runtime")
@@ -95,6 +99,8 @@ def main() -> None:
     args = parser.parse_args()
     if platform.system() not in ("Linux", "Windows"):
         raise SystemExit("Requires Windows or Linux x64")
+    if args.html and os.name != "nt":
+        parser.error("--html requires Windows")
     args.output.mkdir(exist_ok=True, parents=True)
     root = Path(tempfile.mkdtemp(prefix="mailtide-smoke-", dir=args.output)).resolve()
     (root / "probe-only").touch()
@@ -105,7 +111,7 @@ def main() -> None:
                     "--self-contained", "true", "-p:PublishTrimmed=true", "-p:MailtideDesktopSmoke=true",
                     "--artifacts-path", str(root / "build"), "-o", str(publish)], check=True, cwd=REPO)
     if os.name == "nt":
-        launch(root, publish / "Mailtide.Desktop.exe")
+        launch(root, publish / "Mailtide.Desktop.exe", html=args.html)
         return
     image = appimage(root, publish, args.appimagetool.resolve(), args.runtime)
     launch_linux(root, image)

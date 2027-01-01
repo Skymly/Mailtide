@@ -59,6 +59,34 @@ public sealed class RemoteImageJourneyTests
             Assert.IsFalse(button.IsEffectivelyVisible);
         });
 
+    [TestMethod]
+    public Task Reader_failure_keeps_the_selected_body_readable_until_an_explicit_retry() =>
+        ShellHost.RunAsync(async () =>
+        {
+            using var f = new DesktopAppFixture();
+            await using var app = await f.OpenAppAsync();
+            var a = await SeedAsync(f, app, "alpha@example.invalid");
+            using var ui = new JourneyWindow(app);
+            await ui.OpenAsync(a);
+            var reader = ui.Get<MessageHtmlHost>("MessageHtmlView");
+            reader.ReportFailure(new System.Runtime.InteropServices.COMException("busy", unchecked((int)0x800700AA)));
+            await SelectAsync(ui, "1");
+            var retry = ui.Get<Button>("RetryHtmlButton");
+            var text = ui.Get<TextBox>("MessageBodyBox");
+            Assert.IsTrue(text.IsEffectivelyVisible);
+            Assert.Contains("Hello", text.Text!);
+            Assert.IsTrue(retry.IsEffectivelyVisible);
+            await SelectAsync(ui, "3");
+            Assert.IsFalse(retry.IsEffectivelyVisible);
+            await SelectAsync(ui, "2");
+            Assert.IsTrue(retry.IsEffectivelyVisible);
+            ui.Press("RetryHtmlButton");
+            Assert.IsFalse(reader.Failed);
+            Assert.IsFalse(retry.IsEffectivelyVisible);
+            Assert.IsTrue(text.IsEffectivelyVisible);
+            Assert.IsEmpty(reader.Children);
+        });
+
     private sealed class Recorder : HttpMessageHandler
     {
         internal TaskCompletionSource Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);

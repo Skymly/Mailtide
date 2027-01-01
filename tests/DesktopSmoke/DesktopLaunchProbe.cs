@@ -1,6 +1,7 @@
 using Avalonia.Controls;
 using Avalonia.Interactivity;
 using Avalonia.Threading;
+using Avalonia.VisualTree;
 using Mailtide.Core;
 using Mailtide.Desktop.Host;
 using Mailtide.UI;
@@ -38,7 +39,7 @@ internal static class DesktopLaunchProbe
 
     private static void ObserveWindow()
     {
-        Control.LoadedEvent.AddClassHandler<MailShellView>((shell, _) =>
+        Control.LoadedEvent.AddClassHandler<MailShellView>((shell, args) =>
         {
             Stage("shell loaded");
             DispatcherTimer.Run(() =>
@@ -49,23 +50,66 @@ internal static class DesktopLaunchProbe
                     || TopLevel.GetTopLevel(shell) is not Window { IsVisible: true } window)
                     return true;
 
-                File.WriteAllText(Path.Combine(_root, _phase + ".ok"),
-                    $"{_result} empty-ui=ok width={window.Bounds.Width} height={window.Bounds.Height}");
-                Stage("closing window");
-                window.Close();
-                Stage("window closed");
+                _ = FinishAsync(shell, window);
                 return false;
             }, TimeSpan.FromSeconds(1));
         });
     }
 
+    private static async Task FinishAsync(MailShellView shell, Window window)
+    {
+        try
+        {
+            if (shell.GetVisualDescendants().OfType<NativeWebView>().Any())
+                throw new InvalidOperationException("The empty shell attached a native reader.");
+            var result = $"{_result} empty-ui=ok lazy-reader=ok width={window.Bounds.Width} height={window.Bounds.Height}";
+            if (Environment.GetEnvironmentVariable("MAILTIDE_PROBE_HTML") == "1")
+                result += await CheckHtmlAsync(window);
+            File.WriteAllText(Path.Combine(_root, _phase + ".ok"), result);
+            Stage("closing window");
+            window.Close();
+            Stage("window closed");
+        }
+        catch (Exception e) { RecordFailure(e); }
+    }
+
+    private static async Task<string> CheckHtmlAsync(Window owner)
+    {
+        Stage("starting HTML reader");
+        var host = new MessageHtmlHost();
+        var window = new Window { Content = host, Width = 420, Height = 260 };
+        var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        host.ReaderChanged += (_, _) => ready.TrySetResult();
+        window.Show(owner);
+        try
+        {
+            const string html = "<p>Mailtide offline</p>";
+            host.TryShow(html, false);
+            await ready.Task.WaitAsync(TimeSpan.FromSeconds(35));
+            if (host.Failed || host.Children.SingleOrDefault() is not NativeWebView web)
+                throw new InvalidOperationException("Native reader failed to start.");
+            var runtime = web.AdapterInfo;
+            Stage($"navigating {runtime?.Type} {runtime?.Version}");
+            var loaded = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            web.NavigationCompleted += (_, e) => loaded.TrySetResult(e.IsSuccess);
+            host.IsVisible = true;
+            if (!host.TryShow(html, false) || !await loaded.Task.WaitAsync(TimeSpan.FromSeconds(20)))
+                throw new InvalidOperationException("Offline navigation failed.");
+            var text = await web.InvokeScript("document.body.textContent");
+            if (text?.Trim('"') != "Mailtide offline")
+                throw new InvalidOperationException("Unexpected offline document.");
+            return $" html=ok engine={runtime?.Type} version={runtime?.Version}";
+        }
+        finally { window.Close(); }
+    }
+
     private static void RecordFailure(Exception? ex)
     {
-        // Keep the exception type and call site only. Never include wire data, secrets or content.
+        // Keep the exception type, HRESULT and call site only. Never include wire data, secrets or content.
         var failure = Path.Combine(_root, "failed");
         var details = new List<string>();
         for (; ex is not null; ex = ex.InnerException)
-            details.Add($"{ex.GetType().FullName}\n{ex.StackTrace}");
+            details.Add($"{ex.GetType().FullName} 0x{ex.HResult:X8}\n{ex.StackTrace}");
         File.WriteAllLines(failure + ".tmp", details);
         File.Move(failure + ".tmp", failure, overwrite: true);
     }

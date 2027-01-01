@@ -1997,7 +1997,7 @@ public partial class MailShellView : UserControl
 
         if (MessageHtmlView is { IsVisible: true })
         {
-            MessageHtmlView.Focus();
+            MessageHtmlView.Children.FirstOrDefault()?.Focus();
             return;
         }
 
@@ -4569,14 +4569,16 @@ public partial class MailShellView : UserControl
     private void BindMessageBody(BrowseShell browse)
     {
         var html = BindRemoteImages(browse);
-        var showHtml = !browse.BodyUnavailable && !string.IsNullOrEmpty(html);
         var selected = browse.Conversation.FirstOrDefault(card => card.IsSelected);
         var showSelectedBody = selected is not null || browse.Conversation.Count == 0;
-        MessageHtmlView.IsVisible = showHtml;
         BindBodyNotice(browse, showSelectedBody);
 
         var split = MailShellFormatting.SplitQuoted(browse.BodyUnavailable ? string.Empty : browse.BodyText);
         EnsureQuotedState(browse.SelectedMessageId);
+        var hasHtml = showSelectedBody && !browse.BodyUnavailable && !string.IsNullOrWhiteSpace(html);
+        var showHtml = hasHtml && MessageHtmlView.TryShow(HighlightedHtml(browse, html!), _quotedExpanded);
+        MessageHtmlView.IsVisible = showHtml;
+        RetryHtmlButton.IsVisible = hasHtml && MessageHtmlView.Failed;
         var showPlain = !showHtml && !browse.BodyUnavailable && showSelectedBody && !string.IsNullOrWhiteSpace(browse.BodyText);
         MessageBodyBox.IsVisible = showPlain;
         MessageBodyBox.Text = split.Visible;
@@ -4593,40 +4595,35 @@ public partial class MailShellView : UserControl
             QuotedBodyBox.Text = split.Quoted;
             QuotedBodyBox.IsVisible = showPlain && split.HasQuoted && _quotedExpanded;
         }
+    }
 
-        if (!showHtml)
-        {
-            return;
-        }
+    private void OnReaderChanged(object? sender, EventArgs e)
+    {
+        // The selected Message can change while the native controller is starting.
+        if (ReadSurface.IsVisible && _browse is not null)
+            BindMessageBody(_browse);
+    }
 
-        try
+    private void OnRetryHtmlClick(object? sender, RoutedEventArgs e) => MessageHtmlView.Retry();
+
+    private string HighlightedHtml(BrowseShell browse, string html)
+    {
+        var needle = BodyHighlightNeedle(browse);
+        if (!string.IsNullOrWhiteSpace(needle))
         {
-            var renderHtml = html!;
-            var needle = BodyHighlightNeedle(browse);
-            if (!string.IsNullOrWhiteSpace(needle))
+            var current = -1;
+            if (FindInMessageBar?.IsVisible == true
+                && _findHitIndex >= 0
+                && string.Equals(FindInMessageBox?.Text, needle, StringComparison.Ordinal))
             {
-                var current = -1;
-                if (FindInMessageBar?.IsVisible == true
-                    && _findHitIndex >= 0
-                    && string.Equals(FindInMessageBox?.Text, needle, StringComparison.Ordinal))
-                {
-                    current = MailShellFormatting.CurrentBodyFindOccurrence(
-                        MailShellFormatting.FindInConversation(browse.Conversation, needle),
-                        _findHitIndex);
-                }
-
-                renderHtml = HtmlText.Highlight(html, needle, current);
+                current = MailShellFormatting.CurrentBodyFindOccurrence(
+                    MailShellFormatting.FindInConversation(browse.Conversation, needle),
+                    _findHitIndex);
             }
 
-            MessageHtmlView.NavigateToString(
-                HtmlRemoteContentPolicy.WrapForOfflineRender(renderHtml, _quotedExpanded));
+            return HtmlText.Highlight(html, needle, current);
         }
-        catch
-        {
-            MessageHtmlView.IsVisible = false;
-            MessageBodyBox.IsVisible = true;
-            MessageBodyBox.Text = split.Visible.Length > 0 ? split.Visible : browse.BodyText ?? string.Empty;
-        }
+        return html;
     }
 
     private string? BodyHighlightNeedle(BrowseShell browse)
@@ -5024,21 +5021,6 @@ public partial class MailShellView : UserControl
         AccountActionStatus.Text = text;
         AccountActionStatus.IsVisible = !string.IsNullOrEmpty(text);
     }
-
-    private void OnMessageHtmlNavigationStarted(object? sender, WebViewNavigationStartingEventArgs e)
-    {
-        if (HtmlRemoteContentPolicy.IsAllowed(e.Request))
-        {
-            return;
-        }
-
-        // A renderer navigation can be an automatic redirect. Only a
-        // separate, explicit user command may open a link outside Mailtide.
-        e.Cancel = true;
-    }
-
-    private void OnMessageHtmlNewWindowRequested(object? sender, WebViewNewWindowRequestedEventArgs e) =>
-        e.Handled = true;
 
     private async void OnCopySubjectClick(object? sender, RoutedEventArgs e)
     {

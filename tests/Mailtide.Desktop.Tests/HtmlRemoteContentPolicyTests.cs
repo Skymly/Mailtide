@@ -104,10 +104,15 @@ public sealed class HtmlRemoteContentPolicyTests
     [TestMethod]
     public void MailShellView_wraps_HTML_through_offline_allow_list()
     {
-        var root = FindRepoRoot();
-        var view = File.ReadAllText(Path.Combine(root, "src", "Mailtide.UI", "MailShellView.axaml.cs"));
-        Assert.Contains("HtmlRemoteContentPolicy.WrapForOfflineRender", view, StringComparison.Ordinal);
-        Assert.Contains("HtmlRemoteContentPolicy.IsAllowed", view, StringComparison.Ordinal);
+        var ui = Path.Combine(FindRepoRoot(), "src", "Mailtide.UI");
+        var view = File.ReadAllText(Path.Combine(ui, "MailShellView.axaml.cs"));
+        var host = File.ReadAllText(Path.Combine(ui, "MessageHtmlHost.cs"));
+        Assert.Contains("MessageHtmlView.TryShow", view, StringComparison.Ordinal);
+        Assert.DoesNotContain("NavigateToString(", view, StringComparison.Ordinal);
+        Assert.Contains("NavigateToString(HtmlRemoteContentPolicy.WrapForOfflineRender", host, StringComparison.Ordinal);
+        Assert.Contains("NavigationStarted += OnNavigationStarted", host, StringComparison.Ordinal);
+        Assert.Contains("HtmlRemoteContentPolicy.IsAllowed", host, StringComparison.Ordinal);
+        Assert.Contains("NewWindowRequested += OnNewWindowRequested", host, StringComparison.Ordinal);
     }
 
     private static string FindRepoRoot()
